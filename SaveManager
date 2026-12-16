@@ -33,7 +33,7 @@ end
 local SaveManager = {
     Library = nil,
 
-    Folder = "ObsidianLibSettings",
+    Folder = "MNGOLibSettings",
     SubFolder = "",
 
     Ignore = {},
