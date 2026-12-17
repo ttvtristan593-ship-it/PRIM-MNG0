@@ -1,6 +1,17 @@
--- MNGO SCRIPT source  |  MNGO V48 logic on the Linoria-style MNGO library
+-- MNGO SCRIPT source  |  V50  |  MNGO V48 logic on the Linoria-style MNGO library
 -- Game: PRIMAL: Evolved (reads modules under ReplicatedStorage.BadWave)
 --
+-- [V50]    NOCLIP / PHASE (live-checked on PRIMAL: Evolved 2026-12-17):
+--          * the server has a movement speed guard: it fires MovePull {r="speed"} + MoveAsk
+--            and snaps you back when you stay above ~24-27 studs/s for a couple of seconds
+--            (measured: 16/20/25 studs/s for 4 s -> no pull, 30+ -> pulled within ~2 s).
+--            Noclip used to force WalkSpeed 120, so every noclip walk got rubber-banded.
+--            Default is now 22 and the slider tops out at 60 (tooltip warns above ~24).
+--          * phase used a sphere query that also returned terrain and floor slabs, wrote
+--            CanCollide unprotected and was capped at 90 parts. Now: a box column around the
+--            body (knees to above the head), terrain skipped, anything whose top is at foot
+--            level kept solid (you do not fall through floors), per-part pcall, 160 parts,
+--            parts the game re-enables are re-phased, parts restored when you leave.
 -- [V49.2]  * silent-aim hook: the hook's own helper calls (UIS:IsMouseButtonPressed ...)
 --            overwrote the stored namecall method, so the game's real Raycast /
 --            ScreenPointToRay ran under the wrong name ("IsMouseButtonPressed is not a
@@ -190,7 +201,7 @@ local Defaults = {
     AimPrediction = true, AimLeadMs = 50, AimStickiness = 0.4,
     AimTurnBody = true,
     -- Movement
-    Fly = false, FlySpeed = 70, FlyBoost = 3, Noclip = false, NoclipSpeed = 120,
+    Fly = false, FlySpeed = 70, FlyBoost = 3, Noclip = false, NoclipSpeed = 22,
     Phase = false, PhaseRadius = 14,
     Freecam = false, FreecamSpeed = 60, FreecamBoost = 4,
     -- Containers
@@ -1126,13 +1137,13 @@ do
 
     local mvNoclip = Tabs.Movement:AddLeftGroupbox('Noclip')
     addToggleKey(addToggle(mvNoclip, 'Noclip', 'Noclip'), 'NoclipKey', HotkeyDefaults.NoclipKey[1], 'Noclip')
-    addSlider(mvNoclip, 'NoclipSpeed', 'Walk speed while noclipping', 16, 400, 0, '')
-    mvNoclip:AddLabel('turns off your character collision; walk speed is restored when noclip is turned off', true)
+    addSlider(mvNoclip, 'NoclipSpeed', 'Walk speed while noclipping', 8, 60, 0, '', 'the server pulls you back when you are faster than about 24 studs/s for a few seconds (reason: speed)')
+    mvNoclip:AddLabel('turns off your character collision; speeds above about 24 get rubber-banded by the server. walk speed is restored when noclip is turned off', true)
 
     local mvPhase = Tabs.Movement:AddRightGroupbox('Phase')
     addToggleKey(addToggle(mvPhase, 'Phase', 'Phase through structures'), 'PhaseKey', HotkeyDefaults.PhaseKey[1], 'Phase')
-    addSlider(mvPhase, 'PhaseRadius', 'Phase radius', 6, 40, 0, ' studs')
-    mvPhase:AddLabel('drops collision on nearby parts and restores it once you leave the radius', true)
+    addSlider(mvPhase, 'PhaseRadius', 'Phase radius', 4, 30, 0, ' studs')
+    mvPhase:AddLabel('drops collision on walls, meshes and props around your body (not the floor under your feet, not terrain) and restores it once you leave', true)
 
     local mvFreecam = Tabs.Movement:AddRightGroupbox('Freecam')
     addToggleKey(addToggle(mvFreecam, 'Freecam', 'Freecam',
@@ -1527,6 +1538,15 @@ local function setNoclip(on)
     end)
 end
 
+-- vertical extent of a part's bounding box (handles rotated parts and meshes)
+local function partTopBottom(p)
+    local cf, sz = p.CFrame, p.Size
+    local half = (math.abs(cf.RightVector.Y) * sz.X + math.abs(cf.UpVector.Y) * sz.Y
+        + math.abs(cf.LookVector.Y) * sz.Z) * 0.5
+    return cf.Position.Y + half, cf.Position.Y - half
+end
+
+local PHASE_MAX_PARTS = 160
 local function setPhase(on)
     if phaseConn then phaseConn:Disconnect(); phaseConn = nil end
     if not on then
@@ -1540,28 +1560,39 @@ local function setPhase(on)
         local root = char and char:FindFirstChild('HumanoidRootPart')
         if not root then return end
         local radius = C.PhaseRadius
+        local rp = root.Position
+        local feetY = rp.Y - 3                      -- floor you stand on ends here
         local params = OverlapParams.new()
         params.FilterType = Enum.RaycastFilterType.Exclude
         params.FilterDescendantsInstances = { char }
-        params.MaxParts = 90
-        local ok, parts = pcall(function()
-            return workspace:GetPartBoundsInRadius(root.Position, radius, params)
+        params.MaxParts = PHASE_MAX_PARTS
+        -- column around the body: from just under the knees to above the head
+        local okq, parts = pcall(function()
+            return workspace:GetPartBoundsInBox(
+                CFrame.new(rp.X, rp.Y + 1, rp.Z), Vector3.new(radius * 2, 9, radius * 2), params)
         end)
         local now = os.clock()
-        if ok and parts then
+        if okq and parts then
             for _, p in ipairs(parts) do
-                if p:IsA('BasePart') and p.CanCollide and not p:IsDescendantOf(char) then
-                    p.CanCollide = false; phased[p] = now
+                if p.CanCollide and p.ClassName ~= 'Terrain' and not p:IsDescendantOf(char) then
+                    local okp, top = pcall(partTopBottom, p)
+                    -- keep anything whose top is at foot level: that is the ground / floor slab
+                    if okp and top > feetY + 0.7 then
+                        if pcall(function() p.CanCollide = false end) then phased[p] = now end
+                    end
                 end
             end
         end
         for p, t in pairs(phased) do
             if not p.Parent then
                 phased[p] = nil
-            elseif now - t > 1.2 then
-                local okd, d = pcall(function() return (p.Position - root.Position).Magnitude end)
-                if not okd or d > radius * 1.4 then
-                    pcall(function() p.CanCollide = true end); phased[p] = nil
+            else
+                if p.CanCollide then phased[p] = now end   -- game re-enabled it, keep tracking
+                if now - t > 1.2 then
+                    local okd, d = pcall(function() return (p.Position - rp).Magnitude end)
+                    if not okd or d > radius * 1.6 + p.Size.Magnitude * 0.5 then
+                        pcall(function() p.CanCollide = true end); phased[p] = nil
+                    end
                 end
             end
         end
