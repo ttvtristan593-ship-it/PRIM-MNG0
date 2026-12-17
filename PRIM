@@ -1,12 +1,42 @@
--- MNGO V48 | ark-style ini, mutex wild/tamed, level floor, compact labels
--- [V48] Rename to MNGO, remove pill button (RightShift only), wild/tamed
---       mutex mode, MinLevel slider, Compact mode, hide '?/?' noise,
---       container label anti-overlap, Graphics INI page (foliage/shadows/
---       fog/water toggles) with one-click restore.
--- [V47] Black/purple dot-grid UI, consolidated pages, config persistence,
---       raycast-hook silent aim, bind-conflict fixes, wrapped labels.
--- Earlier change log pruned.
-
+-- MNGO SCRIPT source  |  MNGO V48 logic on the Linoria-style MNGO library
+-- Game: PRIMAL: Evolved (reads modules under ReplicatedStorage.BadWave)
+--
+-- [V49.1]  FIXES (live-checked on PRIMAL: Evolved 2026-12-17):
+--          * creature classes: wild creatures carry Owner='w' (the old check
+--            treated any Owner as tamed -> every wild creature was red) and the
+--            creature's Rig child model also carries Species (it was registered
+--            as a second creature -> two overlapping labels). Now: orange = wild,
+--            red = your own tames, purple = other tribes' tames; Rig children
+--            are skipped / de-duplicated.
+--          * aimbot lag: ESP now renders after the aim camera step (no one-frame
+--            lag), target selection runs at 20 Hz, the __namecall hook is a single
+--            shared layer with an early exit (re-executing used to stack layers),
+--            workspace is no longer re-swept continuously, per-frame property
+--            writes only happen on change, visibleTarget() restored.
+--          * containers: slot counts/contents are remembered per container with
+--            their age. Server only answers ContainerCount within interact reach
+--            (~10 studs); contents are captured while a box is open in the
+--            inventory UI. Request rate now respects the server limit (2/s).
+--          * full bright: re-applied every frame at the end of the render step
+--            (the game's LightingController overwrote the one-shot values).
+--          * NEW freecam (Movement tab, key P): scriptable camera, wasd/space/ctrl/q/e,
+--            hold right mouse to look, speed + shift-boost sliders; the character
+--            does not move and the aimbot pauses while it is on.
+-- [V49]    Combat tab = full aimbot (mode / target part / smoothness / FOV cone /
+--          priority / own-tribe + line-of-sight filters / keybind). ESP tab
+--          (was Overlay) groups players, creatures, containers and turrets, each
+--          type with its own toggle and colour picker; the Containers tab is
+--          merged into it. Movement tab regrouped.
+-- [V48-UI] Menu rebuilt on the PRIM-MNG0 library (Window / Tabs / Groupboxes,
+--          Toggles / Options, KeyPickers, ColorPickers). The old hand-built
+--          GUI, bind capture, accent picker and writefile/readfile preset
+--          code are gone: SaveManager owns configs, ThemeManager owns theme.
+--          All scanning, ESP, aim, silent-aim hook, movement, container slot
+--          and graphics logic is carried over unchanged from V48.
+-- [V48]    Rename to MNGO, wild/tamed mutex mode, MinLevel slider, Compact
+--          mode, hide '?/?' noise, container label anti-overlap, Graphics page.
+-- [V47]    raycast-hook silent aim, bind-conflict fixes, wrapped labels.
+ 
 --==================================================================
 --  SERVICES
 --==================================================================
@@ -14,10 +44,14 @@ local Players       = game:GetService('Players')
 local RunService    = game:GetService('RunService')
 local UIS           = game:GetService('UserInputService')
 local RS            = game:GetService('ReplicatedStorage')
-local HttpService   = game:GetService('HttpService')
 local player        = Players.LocalPlayer
 local playerGui     = player:WaitForChild('PlayerGui')
-
+ 
+-- unload a previous run first (its menu, render binds and loops would otherwise stay alive)
+local genv = (getgenv and getgenv()) or _G
+if type(genv.MNGO_UNLOAD) == 'function' then pcall(genv.MNGO_UNLOAD) end
+genv.MNGO_UNLOAD = nil
+ 
 -- clear previous builds
 for _, name in ipairs({
     'MNGOV48','MNGO',
@@ -33,7 +67,7 @@ for _, name in ipairs({
     local old = playerGui:FindFirstChild(name)
     if old then old:Destroy() end
 end
-
+ 
 --==================================================================
 --  GAME MODULES (optional)
 --==================================================================
@@ -43,81 +77,115 @@ pcall(function() TribeStore       = require(RS.BadWave.Client.TribeStore) end)
 pcall(function() BuildDefs        = require(RS.BadWave.Shared.BuildDefs) end)
 pcall(function() Interact         = require(RS.BadWave.Client.InteractController) end)
 pcall(function() CreatureRegistry = require(RS.BadWave.Shared.Registry.Creatures) end)
-
+ 
 local function regFor(s)
     if typeof(s) ~= 'string' or not CreatureRegistry then return nil end
     local k = string.lower(s)
     return CreatureRegistry[k] or CreatureRegistry['creature.'..k]
 end
-
+ 
 --==================================================================
---  EXECUTOR BRIDGES (for config save and silent-aim hook)
+--  EXECUTOR BRIDGES (silent-aim hook only; config files are SaveManager's)
 --==================================================================
-local exWrite, exRead, exIsFile, exMakeFolder, exIsFolder
 local exHookMM, exGetNM, exCheckCall
 pcall(function()
     local env = getfenv()
-    exWrite      = rawget(env, 'writefile')
-    exRead       = rawget(env, 'readfile')
-    exIsFile     = rawget(env, 'isfile')
-    exMakeFolder = rawget(env, 'makefolder')
-    exIsFolder   = rawget(env, 'isfolder')
     exHookMM     = rawget(env, 'hookmetamethod')
     exGetNM      = rawget(env, 'getnamecallmethod')
     exCheckCall  = rawget(env, 'checkcaller')
 end)
--- also check _G for executors that stash tools there (gethui, getgenv variants)
+-- executors that inject globals through the environment metatable (rawget misses them)
+pcall(function() exHookMM    = exHookMM    or hookmetamethod end)
+pcall(function() exGetNM     = exGetNM     or getnamecallmethod end)
+pcall(function() exCheckCall = exCheckCall or checkcaller end)
+-- also check _G for executors that stash tools there
 if not exHookMM then pcall(function() exHookMM = rawget(_G, 'hookmetamethod') end) end
 if not exGetNM  then pcall(function() exGetNM  = rawget(_G, 'getnamecallmethod') end) end
-if not exWrite  then pcall(function() exWrite  = rawget(_G, 'writefile') end) end
-if not exRead   then pcall(function() exRead   = rawget(_G, 'readfile') end) end
-if not exIsFile then pcall(function() exIsFile = rawget(_G, 'isfile') end) end
-local CONFIG_FOLDER = 'BadWaveVisuals'
-local CONFIG_FILE   = CONFIG_FOLDER..'/config.json'
-
-local canSave  = exWrite ~= nil and exRead ~= nil and exIsFile ~= nil
-local canHook  = exHookMM ~= nil and exGetNM ~= nil
-
+if not exCheckCall then pcall(function() exCheckCall = rawget(_G, 'checkcaller') end) end
+ 
+local canHook = exHookMM ~= nil and exGetNM ~= nil
+ 
+--==================================================================
+--  UI LIBRARY (PRIM-MNG0: main / ThemeManager / SaveManager)
+--==================================================================
+local repo = 'https://raw.githubusercontent.com/ttvtristan593-ship-it/PRIM-MNG0/main/'
+local Library      = loadstring(game:HttpGet(repo .. 'main'))()
+local ThemeManager = loadstring(game:HttpGet(repo .. 'ThemeManager'))()
+local SaveManager  = loadstring(game:HttpGet(repo .. 'SaveManager'))()
+ 
+local Options = Library.Options
+local Toggles = Library.Toggles
+ 
+genv.MNGO_UNLOAD = function() pcall(function() Library:Unload() end) end
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+ 
 --==================================================================
 --  DEFAULTS
 --==================================================================
-local DefaultBinds = {
-    Menu      = { key = Enum.KeyCode.RightShift },
-    MenuAlt   = { key = Enum.KeyCode.Insert     },
-    Fly       = { key = Enum.KeyCode.F          },
-    Phase     = { key = Enum.KeyCode.G          },
-    Noclip    = { key = Enum.KeyCode.N          },
-    Aim       = { key = Enum.KeyCode.X          },
-    AimMode   = { key = Enum.KeyCode.R          },
-    Unload    = { key = Enum.KeyCode.End        },
+ 
+-- ESP categories: { category id, menu label, colour key, default colour }.
+-- Container ids come from classifyContainer(); turret ids from TurretFragments.
+local ContainerCats = {
+    { 'Storage',   'Storage',            'c_Storage',  Color3.fromRGB(235,191,105) },
+    { 'Troughs',   'Feeding troughs',    'c_Troughs',  Color3.fromRGB(140,210,120) },
+    { 'Forges',    'Forges / kilns',     'c_Forges',   Color3.fromRGB(255,140, 60) },
+    { 'Smithies',  'Smithies / anvils',  'c_Smithies', Color3.fromRGB(190,190,205) },
+    { 'Mortars',   'Mortars',            'c_Mortars',  Color3.fromRGB(170,230,210) },
+    { 'Vaults',    'Vaults',             'c_Vaults',   Color3.fromRGB(255,215, 80) },
+    { 'Stations',  'Crafting stations',  'c_Stations', Color3.fromRGB(120,170,255) },
+    { 'AmmoBoxes', 'Ammo boxes',         'c_AmmoBoxes',Color3.fromRGB(255,120,160) },
+    { 'Fuel',      'Fuel / fires',       'c_Fuel',     Color3.fromRGB(255,200,120) },
+    { 'Other',     'Other containers',   'container',  Color3.fromRGB(235,191,105) },
 }
-
+local TurretCats = {
+    { 'AutoTurrets',  'Auto turrets',  'autoturret',  Color3.fromRGB(100,255,140) },
+    { 'HeavyTurrets', 'Heavy turrets', 'heavyturret', Color3.fromRGB(255, 80, 80) },
+    { 'Ballistas',    'Ballistas',     'ballista',    Color3.fromRGB(255,190, 70) },
+    { 'Other',        'Other turrets', 't_Other',     Color3.fromRGB(255,150,200) },
+}
+ 
+-- aimbot dropdown values (shared by the menu and the aim logic)
+local AimModeNames       = { 'Silent', 'Lock', 'Snap' }
+local AimPartNames       = { 'Head', 'Chest', 'Body center', 'Root', 'Closest to crosshair' }
+local AimActivationNames = { 'Always', 'Holding fire (LMB)', 'Holding aim (RMB)' }
+local AimPriorityNames   = { 'Balanced', 'Closest to crosshair', 'Closest distance', 'Lowest health' }
+ 
 local Defaults = {
-    -- Overlay
+    -- ESP: master switches (per-type Show_ / ShowT_ keys are added below)
     Enabled = true, Players = true, NPCs = true, Creatures = true,
     Containers = true, Turrets = true,
+    ShowWild = true, ShowTamed = true, ShowEnemyTames = true,
     ThroughWalls = true, OnlyOnScreen = true, RequireLOS = false,
     HideTribe = false, HideAllies = false,
     Boxes = true, BoxFill = false, HealthBars = true, Outline = true,
     Health = true, Distance = true, Ammo = true, Slots = true, Tribe = true, Owner = false,
     DisplayNames = false, TextUsesCategory = true, Status = true,
     Compact = false,                  -- one-line labels, drops distance/stats clutter
-    -- Creature mode: 1=both, 2=wild only, 3=tamed only
-    CreatureMode = 1,
     MinCreatureLevel = 0,             -- hide creatures below this level
-    -- Combat
-    Aim = false, AimLock = false, AimSilent = true,
+    -- Combat / aimbot
+    Aim = false,
+    AimMode = 'Silent',               -- Silent (hook + yaw) / Lock (smooth camera) / Snap (flick on click)
+    AimPart = 'Head',
+    AimActivation = 'Always',         -- Lock mode only
+    AimPriority = 'Balanced',
+    AimSmooth = 35,                   -- Lock mode: 0 = instant, 95 = very slow
+    AimFov = 45,                      -- degrees from the crosshair
+    AimMaxDistance = 320,             -- studs
+    ShowFov = true,
     AimPlayers = true, AimCreatures = true,
     AimWild = true, AimTamed = true, AimSleepersOnly = false,
-    AimRadius = 320, ShowFov = true,
-    AimPrediction = true, AimStickiness = 0.4,
-    AimMinLevel = 0,
+    AimMinLevel = 0, AimSkipOwnTribe = true, AimVisibleOnly = false,
+    AimPrediction = true, AimLeadMs = 50, AimStickiness = 0.4,
+    AimTurnBody = true,
     -- Movement
-    Fly = false, FlySpeed = 70, Noclip = false, NoclipSpeed = 120,
+    Fly = false, FlySpeed = 70, FlyBoost = 3, Noclip = false, NoclipSpeed = 120,
     Phase = false, PhaseRadius = 14,
+    Freecam = false, FreecamSpeed = 60, FreecamBoost = 4,
     -- Containers
     HideEmpty = false, HideFull = false, Occupancy = true, SlotPoll = true,
-    HideUnknownSlots = true,          -- hide '?/?' noise when server didn't reply
+    ShowContents = true, ContentLines = 6,
+    HideUnknownSlots = false,         -- hide the 'not scanned' line for boxes the server never answered
     -- Graphics INI
     GfxHideGrass = false, GfxHideLeaves = false, GfxHideTrees = false,
     GfxHideRocks = false, GfxHideWater = false,
@@ -125,85 +193,78 @@ local Defaults = {
     -- Numeric
     TextSize = 14, MaxDistance = 50000, BoxThickness = 1,
     TextOpacity = 100, FillOpacity = 12,
-    MaxMarkers = 300, RefreshInterval = 0, ScanInterval = 1,
-    SlotNear = 400, SlotBurst = 8,
+    MaxMarkers = 300, RefreshInterval = 0.1, ScanInterval = 1,
+    SlotNear = 16,
 }
-
+ 
 local DefaultColors = {
     player = Color3.fromRGB(100,195,255),
     npc    = Color3.fromRGB(200,145,255),
-    -- Orange: wild creatures.  Red: tamed creatures (any owner).
-    wild   = Color3.fromRGB(255,170, 70),
-    tamed  = Color3.fromRGB(255, 80, 95),
-
-    container  = Color3.fromRGB(235,191,105),
-    autoturret = Color3.fromRGB(100,255,140),
-    heavyturret= Color3.fromRGB(255, 80, 80),
-    ballista   = Color3.fromRGB(255,190, 70),
-
+    -- Orange: wild creatures.  Red: your own tames.  Purple: other tribes' tames.
+    wild   = Color3.fromRGB(255,150, 30),
+    tamed  = Color3.fromRGB(255, 40, 40),
+    enemy  = Color3.fromRGB(200, 90,255),
+ 
     text    = Color3.fromRGB(240,240,250),
     barGood = Color3.fromRGB( 90,255,130),
     barBad  = Color3.fromRGB(255, 70, 70),
     fov     = Color3.fromRGB(190,130,255),
 }
-
-local Palette = {
-    bg      = Color3.fromRGB( 10,  7, 18),
-    panel   = Color3.fromRGB( 18, 12, 32),
-    panel2  = Color3.fromRGB( 24, 16, 42),
-    field   = Color3.fromRGB( 30, 20, 52),
-    border  = Color3.fromRGB( 60, 40, 95),
-    accent  = Color3.fromRGB(168, 85,247),
-    accent2 = Color3.fromRGB(139, 60,220),
-    text    = Color3.fromRGB(240,240,250),
-    muted   = Color3.fromRGB(150,140,180),
-    danger  = Color3.fromRGB(255, 90,110),
-    dot     = Color3.fromRGB(255,255,255),
-}
-
-local Font     = Enum.Font.Gotham
-local FontBold = Enum.Font.GothamBold
-
+ 
+-- per-type toggles and colours for containers and turrets
+local ContainerColorKey, TurretColorKey = {}, {}
+for _, c in ipairs(ContainerCats) do
+    Defaults['Show_' .. c[1]] = true
+    DefaultColors[c[3]] = c[4]
+    ContainerColorKey[c[1]] = c[3]
+end
+for _, c in ipairs(TurretCats) do
+    Defaults['ShowT_' .. c[1]] = true
+    DefaultColors[c[3]] = c[4]
+    TurretColorKey[c[1]] = c[3]
+end
+ 
 --==================================================================
 --  STATE
 --==================================================================
-local Binds            = table.clone(DefaultBinds)
 local C                = table.clone(Defaults)
 local Colors           = table.clone(DefaultColors)
 local tracked          = {}
 local connections      = {}
-local refreshControls  = {}
-local bindLabels       = {}
-local capturing        = nil
 local running          = true
-local activeSlider, dragStart, dragOrigin, dragInput
-local flyActive, noclipActive, phaseActive = false, false, false
+local flyActive, noclipActive, phaseActive, freecamActive = false, false, false, false
 local demoTarget, demoRequested = nil, false
 local demoStats = {
     Health=1500, MaxHealth=2000, AmmoCount=240, AmmoCapacity=600,
     AmmoPerShot=4, RangeStuds=80, OccupiedSlots=3, Capacity=6,
     TribeName='Sample data', Enabled=true,
 }
-local slotCache, slotState, capCache, lastSend = {}, {}, {}, 0
+local slotState, capCache = {}, {}
 local lastAimTarget, lastAimTick = nil, 0
 -- forward-declared so UI callbacks can reference them before the graphics
 -- module is defined further down
 local gfxRefresh, gfxRestoreAll
-
+-- UI labels that the render / diagnostics loops write into (set in the UI build)
+local containerStatusLabel, diagLabel, aimStatusLabel, moveStatusLabel
+ 
 local D = {
     scans=0, frames=0, frameErrors=0, lastError='', errors=0, registered=0,
     drawn=0, demoDrawn=0, rejected={}, entries={},
-    slotResolved=0, slotMissing=0, slotNet=0, slotNetAim=0, slotNetOther=0,
+    slotResolved=0, slotMissing=0, slotNet=0, slotNetAim=0, slotNetOther=0, contCaptured=0,
     slotNetSent=0, slotNetFail=0, slotNetDrop=0, capConfig=0,
     teamHidden=0, allyHidden=0, badObjects=0,
     containerRoot=false, net=Net~=nil, store=TribeStore~=nil,
     creatureHidden=0, phased=0, aimTarget='none',
-    hookInstalled=false, saveOk=canSave,
+    hookInstalled=false, containersShown=0,
 }
-
+ 
 --==================================================================
 --  LOGGING AND BASIC HELPERS
 --==================================================================
+local TextColor = Color3.fromRGB(240, 240, 250)
+local Font      = Enum.Font.Gotham
+local FontBold  = Enum.Font.GothamBold
+ 
 local function log(level, message)
     local msg = tostring(message):sub(1, 500)
     local last = D.entries[#D.entries]
@@ -215,48 +276,40 @@ local function log(level, message)
     end
     if level == 'ERROR' then D.errors += 1 end
 end
-
+ 
 local function protect(stage, fn, ...)
     local ok, err = pcall(fn, ...)
     if not ok then log('ERROR', stage..': '..tostring(err)) end
     return ok
 end
-
+ 
 local function connect(signal, fn)
     local c = signal:Connect(function(...) protect('event', fn, ...) end)
     table.insert(connections, c)
     return c
 end
-
+ 
 local function new(class, parent, props)
     local o = Instance.new(class)
     for k, v in pairs(props or {}) do o[k] = v end
     o.Parent = parent
     return o
 end
-
+ 
 local function round(o, n)
     new('UICorner', o, { CornerRadius = UDim.new(0, n) })
 end
-
-local function stroke(o, color, thickness)
-    return new('UIStroke', o, {
-        Color = color or Palette.border,
-        Thickness = thickness or 1,
-        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-    })
-end
-
+ 
 local function frame(parent, props)
     props = props or {}
     props.BorderSizePixel = 0
     return new('Frame', parent, props)
 end
-
+ 
 local function text(parent, props)
     props = props or {}
     props.Font            = props.Font or Font
-    props.TextColor3      = props.TextColor3 or Palette.text
+    props.TextColor3      = props.TextColor3 or TextColor
     props.TextSize        = props.TextSize or 14
     props.BackgroundTransparency = 1
     props.BorderSizePixel = 0
@@ -265,130 +318,25 @@ local function text(parent, props)
     if props.TextWrapped == nil then props.TextWrapped = true end
     return new('TextLabel', parent, props)
 end
-
-local function button(parent, props)
-    props = props or {}
-    props.Font            = props.Font or FontBold
-    props.TextColor3      = props.TextColor3 or Palette.text
-    props.TextSize        = props.TextSize or 13
-    props.BorderSizePixel = 0
-    props.AutoButtonColor = false
-    return new('TextButton', parent, props)
-end
-
---==================================================================
---  SAVE / LOAD
---==================================================================
-local function serializeBind(b)
-    if not b then return nil end
-    if b.key   then return { type='key',   name=b.key.Name   } end
-    if b.mouse then return { type='mouse', name=b.mouse.Name } end
-    return nil
-end
-
-local function deserializeBind(t)
-    if type(t) ~= 'table' then return nil end
-    if t.type == 'key' then
-        local k = Enum.KeyCode[t.name]
-        return k and { key = k } or nil
-    end
-    if t.type == 'mouse' then
-        local m = Enum.UserInputType[t.name]
-        return m and { mouse = m } or nil
-    end
-end
-
-local function serializeColor(c) return { c.R, c.G, c.B } end
-local function deserializeColor(t)
-    if type(t) ~= 'table' or #t < 3 then return nil end
-    return Color3.new(tonumber(t[1]) or 0, tonumber(t[2]) or 0, tonumber(t[3]) or 0)
-end
-
-local function saveConfig()
-    if not canSave then return false, 'executor has no file api' end
-    local payload = { version = 47, settings = {}, binds = {}, colors = {} }
-    for k, _ in pairs(Defaults) do payload.settings[k] = C[k] end
-    for k, v in pairs(Binds) do payload.binds[k] = serializeBind(v) end
-    for k, v in pairs(Colors) do payload.colors[k] = serializeColor(v) end
-    local ok, encoded = pcall(function() return HttpService:JSONEncode(payload) end)
-    if not ok then return false, encoded end
-    local wrote
-    ok, wrote = pcall(function()
-        if exIsFolder and not exIsFolder(CONFIG_FOLDER) and exMakeFolder then
-            exMakeFolder(CONFIG_FOLDER)
-        end
-        exWrite(CONFIG_FILE, encoded)
-    end)
-    if not ok then return false, wrote end
-    return true
-end
-
-local function loadConfig()
-    if not canSave then return false, 'executor has no file api' end
-    if not exIsFile(CONFIG_FILE) then return false, 'no saved preset' end
-    local ok, raw = pcall(function() return exRead(CONFIG_FILE) end)
-    if not ok then return false, raw end
-    local decodedOk, data = pcall(function() return HttpService:JSONDecode(raw) end)
-    if not decodedOk or type(data) ~= 'table' then return false, 'corrupt preset' end
-    if type(data.settings) == 'table' then
-        for k, def in pairs(Defaults) do
-            local v = data.settings[k]
-            if type(v) == type(def) then C[k] = v end
-        end
-    end
-    if type(data.binds) == 'table' then
-        for k, _ in pairs(DefaultBinds) do
-            local b = deserializeBind(data.binds[k])
-            if b then Binds[k] = b end
-        end
-    end
-    if type(data.colors) == 'table' then
-        for k, _ in pairs(DefaultColors) do
-            local col = deserializeColor(data.colors[k])
-            if col then Colors[k] = col end
-        end
-    end
-    return true
-end
-
--- try to load now so the first paint reflects the user's preset
-local loadedOk, loadErr = loadConfig()
-
---==================================================================
---  BIND HELPERS
---==================================================================
-local function bindName(b)
-    if not b then return 'unset' end
-    if b.key   then return b.key.Name end
-    if b.mouse then return (string.gsub(b.mouse.Name, 'MouseButton', 'MB')) end
-    return 'unset'
-end
-
-local function bindMatches(b, input)
-    if not b then return false end
-    if b.key   and input.KeyCode      == b.key   then return true end
-    if b.mouse and input.UserInputType == b.mouse then return true end
-    return false
-end
-
+ 
 --==================================================================
 --  DATA READERS
 --==================================================================
 local summaryByTarget = {}
 local ownerNames      = {}
 local localIdentity   = { names = {}, tribeId = nil }
-
+ 
 local function containerRoot()
     local folder = workspace:FindFirstChild('BadWaveContainers')
     return folder and folder:IsA('Folder') and folder or nil
 end
-
+ 
 local function isContainer(o)
     if o:GetAttribute('ContainerId') ~= nil or o:GetAttribute('StructId') ~= nil then return true end
     local root = containerRoot()
     return root ~= nil and o.Parent == root
 end
-
+ 
 local function refreshSummaries()
     table.clear(summaryByTarget)
     local folder = playerGui:FindFirstChild('ContainerSummaries')
@@ -400,7 +348,7 @@ local function refreshSummaries()
         end
     end
 end
-
+ 
 local function refreshOwnerNames()
     table.clear(ownerNames)
     for _, p in ipairs(Players:GetPlayers()) do
@@ -411,7 +359,7 @@ local function refreshOwnerNames()
         end
     end
 end
-
+ 
 local function refreshLocalIdentity()
     table.clear(localIdentity.names)
     localIdentity.tribeId = player:GetAttribute('BW_TribeId')
@@ -421,7 +369,7 @@ local function refreshLocalIdentity()
     end
     localIdentity.names[string.lower(player.Name)] = true
 end
-
+ 
 local function stat(o, key)
     if o == demoTarget then return demoStats[key] end
     local record = summaryByTarget[o]
@@ -429,14 +377,14 @@ local function stat(o, key)
     if v ~= nil then return v end
     return o:GetAttribute(key)
 end
-
+ 
 local function statAny(o, keys)
     for _, k in ipairs(keys) do
         local v = stat(o, k)
         if v ~= nil then return v end
     end
 end
-
+ 
 local function tribeNameFor(id)
     if typeof(id) ~= 'number' then return nil end
     local bw = RS:FindFirstChild('BadWave')
@@ -445,7 +393,7 @@ local function tribeNameFor(id)
     local v = tn:GetAttribute('t'..tostring(id))
     if typeof(v) == 'string' and v ~= '' then return v end
 end
-
+ 
 local function ownerTribeId(o)
     local owner = stat(o, 'Owner')
     if typeof(owner) == 'string' then
@@ -453,7 +401,7 @@ local function ownerTribeId(o)
         if id then return tonumber(id) end
     end
 end
-
+ 
 local function computeOwnOrTribal(o, data)
     local owner = stat(o, 'Owner')
     if TribeStore then
@@ -467,7 +415,7 @@ local function computeOwnOrTribal(o, data)
     if data and data.player == player then return true end
     return false
 end
-
+ 
 local function isOwnOrTribal(o, data)
     local now = os.clock()
     if data and data.ownAt and now - data.ownAt < 0.5 then return data.own == true end
@@ -478,7 +426,7 @@ local function isOwnOrTribal(o, data)
     end
     return ok and result
 end
-
+ 
 local function isAlly(o, data)
     local now = os.clock()
     if data and data.allyAt and now - data.allyAt < 0.5 then return data.ally == true end
@@ -497,31 +445,61 @@ local function isAlly(o, data)
     end
     return ok and result
 end
-
--- Returns 'wild' (no owner) or 'tamed' (any owner, including own tribe).
--- Simplified from v47's wild/tribe/enemy split so mutex filtering and
--- colouring line up with the user's two-colour model (orange / red).
-local function creatureClass(o)
-    local owner = o:GetAttribute('Owner') or o:GetAttribute('TribeId')
-        or o:GetAttribute('TameOwner') or o:GetAttribute('TamedBy')
-    if owner == nil then
-        local st = o:GetAttribute('State')
-        if typeof(st) == 'string' and string.find(string.lower(st), 'tame', 1, true) then
-            return 'tamed'
+ 
+-- Creature ownership.  Checked live 2026-12-17: wild creatures carry Owner='w';
+-- tames carry Owner='t:<tribeId>' or 'p:<userId>' (plus OwnerName).  The old test
+-- "any Owner attribute = tamed" made every wild creature look tamed.
+local WildOwner = { w = true, wild = true }
+local ownerMineCache = {}
+ 
+local function ownerKeyIsMine(ownerKey)
+    local now = os.clock()
+    local hit = ownerMineCache[ownerKey]
+    if hit and now - hit.at < 1 then return hit.v end
+    local mine = false
+    if TribeStore then
+        local ok, res = pcall(TribeStore.isMine, ownerKey)
+        if ok and res == true then mine = true end
+    end
+    if not mine then
+        local my = player:GetAttribute('BW_Owner')
+        if typeof(my) == 'string' and my == ownerKey then
+            mine = true
+        elseif ownerKey == 'p:' .. tostring(player.UserId) then
+            mine = true
+        elseif localIdentity.tribeId ~= nil and ownerKey == 't:' .. tostring(localIdentity.tribeId) then
+            mine = true
         end
+    end
+    ownerMineCache[ownerKey] = { v = mine, at = now }
+    return mine
+end
+ 
+-- 'wild' | 'own' (you or your tribe) | 'enemy' (someone else's tame)
+local function creatureClass(o)
+    local owner = o:GetAttribute('Owner')
+    if typeof(owner) ~= 'string' or owner == '' or WildOwner[string.lower(owner)] then
         return 'wild'
     end
-    return 'tamed'
+    return ownerKeyIsMine(owner) and 'own' or 'enemy'
 end
-
+ 
 local function creatureIsOwnTribe(o)
-    local owner = o:GetAttribute('Owner') or o:GetAttribute('TribeId')
-        or o:GetAttribute('TameOwner') or o:GetAttribute('TamedBy')
-    if owner == nil then return false end
-    local id = tonumber(tostring(owner):match('(%d+)') or '')
-    return id ~= nil and localIdentity.tribeId ~= nil and id == localIdentity.tribeId
+    return creatureClass(o) == 'own'
 end
-
+ 
+local function classTag(class)
+    if class == 'own' then return 'OWN TAME' end
+    if class == 'enemy' then return 'ENEMY TAME' end
+    return 'WILD'
+end
+ 
+local function classColor(class)
+    if class == 'own' then return Colors.tamed end
+    if class == 'enemy' then return Colors.enemy end
+    return Colors.wild
+end
+ 
 local function isSleeper(o)
     local st = o:GetAttribute('State')
     if typeof(st) ~= 'string' then return false end
@@ -531,27 +509,12 @@ local function isSleeper(o)
         or string.find(s, 'torpor', 1, true) ~= nil
         or string.find(s, 'knock',  1, true) ~= nil
 end
-
+ 
 local function number(v)
     return typeof(v) == 'number' and v == v and v >= 0 and v < math.huge
         and string.format('%.0f', v) or '?'
 end
-
-local SlotOccupied = { 'OccupiedSlots','Slots','UsedSlots','SlotCount','SlotsUsed','FilledSlots','Used' }
-local SlotCapacity = { 'Capacity','MaxSlots','SlotCapacity','MaxItems','SlotsMax','TotalSlots','SlotMax','Max' }
-local IgnoreAttrs = {
-    ContainerId=true,ContainerKind=true,Health=true,MaxHealth=true,Owner=true,
-    StructId=true,ClientArt=true,TurretArtVer=true,Title=true,Enabled=true,PlacedBy=true,
-}
-
-local function valueFromChildren(container, keys)
-    if not container then return nil end
-    for _, k in ipairs(keys) do
-        local c = container:FindFirstChild(k)
-        if c and (c:IsA('IntValue') or c:IsA('NumberValue')) then return c.Value end
-    end
-end
-
+ 
 local function configCapacity(structId)
     if not BuildDefs or typeof(structId) ~= 'string' then return nil end
     local cached = capCache[structId]
@@ -581,97 +544,184 @@ local function configCapacity(structId)
     if found then D.capConfig += 1 end
     return found
 end
-
-local function scanAttributeItems(o)
-    local count = 0
-    for k, v in pairs(o:GetAttributes()) do
-        if not IgnoreAttrs[k] and typeof(v) == 'number' and v > 0 then count += 1 end
-    end
-    if count > 0 then return count end
+ 
+--==================================================================
+--  CONTAINER MEMORY
+--  What the client can really learn about a container (checked live 2026-12-17):
+--   * ContainerCount(id) -> ContainerCountSync{id,used,slots}. The server only
+--     answers while you are inside interact reach (~10 studs); farther requests
+--     get no reply at all.
+--   * Item contents exist on the client only while a container is open in the
+--     inventory UI: InventoryUI.snapshot().ext = { id, struct, kind, size,
+--     entries = { {s=slot, i=itemId, q=qty}, ... } }.
+--  Both are remembered per container id; the ESP shows the last seen state and
+--  how old it is.
+--==================================================================
+local ItemDefs, InventoryUI
+pcall(function() ItemDefs    = require(RS.BadWave.Shared.ItemDefs) end)
+pcall(function() InventoryUI = require(RS.BadWave.Client.InventoryUI) end)
+ 
+local contMem     = {}   -- [containerId] = { used, slots, countAt, items, itemsAt, title }
+local capByStruct = {}   -- [structId] = slot count learned from the server / open UI
+local idIndex     = {}   -- [containerId] = tracked container instance
+local lookId, lookAt = nil, 0
+ 
+local function fmtAge(s)
+    if s < 90   then return string.format('%ds', math.floor(s)) end
+    if s < 5400 then return string.format('%dm', math.floor(s / 60)) end
+    return string.format('%dh', math.floor(s / 3600))
 end
-
+ 
 local function resolveSlots(o)
     local id = stat(o, 'ContainerId')
-    if typeof(id) == 'number' then
-        local hit = slotCache[id]
-        if hit and os.clock() - hit.at <= 6 then
-            D.slotNet += 1
-            return hit.used, hit.slots, 'net'
+    local mem = typeof(id) == 'number' and contMem[id] or nil
+    if mem and mem.used then
+        D.slotNet += 1
+        return mem.used, mem.slots, 'server', os.clock() - mem.countAt
+    end
+    local struct = stat(o, 'StructId')
+    local cap = (typeof(struct) == 'string') and (capByStruct[struct] or configCapacity(struct)) or nil
+    return nil, cap, cap and 'config' or nil, nil
+end
+ 
+local function itemName(itemId)
+    if ItemDefs then
+        local ok, def = pcall(ItemDefs.get, itemId)
+        if ok and type(def) == 'table' and type(def.name) == 'string' then return def.name end
+    end
+    return tostring(itemId)
+end
+ 
+local function containerPos(o)
+    local ok, cf = pcall(o.GetPivot, o)
+    if ok and cf then return cf.Position end
+end
+ 
+-- which tracked container is the one currently open in the inventory UI?
+local function findContainerForExt(ext)
+    local struct = ext.struct
+    if typeof(struct) == 'string' then
+        -- 1. what the crosshair was on right before the UI opened
+        local lo = lookId and idIndex[lookId]
+        if lo and lo.Parent and os.clock() - lookAt < 8 and lo:GetAttribute('StructId') == struct then
+            return lookId
+        end
+        -- 2. nearest container of that struct type inside interact reach
+        local char = player.Character
+        local root = char and char:FindFirstChild('HumanoidRootPart')
+        if root then
+            local bestId, bestD = nil, 18
+            for id, o in pairs(idIndex) do
+                if o.Parent and o:GetAttribute('StructId') == struct then
+                    local pos = containerPos(o)
+                    if pos then
+                        local dd = (pos - root.Position).Magnitude
+                        if dd < bestD then bestId, bestD = id, dd end
+                    end
+                end
+            end
+            if bestId then return bestId end
         end
     end
-    local occupied = statAny(o, SlotOccupied)
-    local capacity = statAny(o, SlotCapacity)
-    local source   = occupied and 'attribute' or nil
-    if not capacity then
-        capacity = configCapacity(stat(o, 'StructId'))
-        if capacity then source = source or 'config' end
-    end
-    if not occupied and summaryByTarget[o] then
-        occupied = valueFromChildren(summaryByTarget[o], SlotOccupied)
-        if occupied then source = 'record' end
-    end
-    if not occupied then
-        occupied = scanAttributeItems(o)
-        if occupied then source = source or 'attribute scan' end
-    end
-    return occupied, capacity, source
+    -- 3. the id the UI itself reports
+    if typeof(ext.id) == 'number' and idIndex[ext.id] and idIndex[ext.id].Parent then return ext.id end
 end
-
+ 
+local function captureOpenContainer()
+    if not InventoryUI then return end
+    local okO, isOpen = pcall(InventoryUI.isOpen)
+    if not okO or not isOpen then
+        -- remember what the crosshair is on so the next open can be attributed
+        if Interact then
+            local ok, t = pcall(function() return Interact.getTarget() end)
+            if ok and type(t) == 'table' and typeof(t.id) == 'number' and idIndex[t.id] then
+                lookId, lookAt = t.id, os.clock()
+            end
+        end
+        return
+    end
+    local okS, snap = pcall(InventoryUI.snapshot)
+    if not okS or type(snap) ~= 'table' or type(snap.ext) ~= 'table' then return end
+    local ext = snap.ext
+    if type(ext.entries) ~= 'table' then return end
+    local id = findContainerForExt(ext)
+    if not id then return end
+    local tally, used = {}, 0
+    for _, e in pairs(ext.entries) do
+        if type(e) == 'table' and e.i ~= nil then
+            used += 1
+            local q = type(e.q) == 'number' and e.q or 1
+            tally[e.i] = (tally[e.i] or 0) + q
+        end
+    end
+    local items = {}
+    for itemId, q in pairs(tally) do
+        table.insert(items, { name = itemName(itemId), q = q })
+    end
+    table.sort(items, function(a, b)
+        if a.q ~= b.q then return a.q > b.q end
+        return a.name < b.name
+    end)
+    local now = os.clock()
+    local mem = contMem[id] or {}
+    mem.items, mem.itemsAt = items, now
+    if type(ext.size) == 'number' and ext.size > 0 then
+        mem.used, mem.slots, mem.countAt = used, ext.size, now
+        if typeof(ext.struct) == 'string' then capByStruct[ext.struct] = ext.size end
+    end
+    contMem[id] = mem
+    D.contCaptured += 1
+end
+ 
+-- ContainerCount is rate limited server side (2/s, burst 4) and only answered
+-- inside interact reach, so: one request at a time, nearest first, only boxes in
+-- reach, with backoff for boxes that never answer.
+local sendTokens, tokenAt = 2, os.clock()
 local function pollSlots()
     if not Net or not C.SlotPoll or not C.Slots then return end
     local now = os.clock()
-    if now - lastSend < 0.4 then return end
-    lastSend = now
+    sendTokens = math.min(2, sendTokens + (now - tokenAt) * 1.5)
+    tokenAt = now
     local char = player.Character
     local root = char and char:FindFirstChild('HumanoidRootPart')
     if not root then return end
     local origin = root.Position
-    local target
-    if Interact then
-        local ok, t = pcall(function() return Interact.getTarget() end)
-        if ok then target = t end
-    end
-    local list = {}
-    for o, d in pairs(tracked) do
-        local id = d.containerId
-        if typeof(id) == 'number' and d.kind == 'container' then
+    local bestId, bestScore
+    for id, o in pairs(idIndex) do
+        if not o.Parent then
+            idIndex[id] = nil
+        else
             local st = slotState[id]
-            local cached = slotCache[id]
-            local fresh = cached and now - cached.at <= 4
-            if not fresh then
-                if st and st.sentAt and now - st.sentAt > 1.2 then
-                    st.fails = (st.fails or 0) + 1
-                    st.cool  = now + math.min(20, 3 + st.fails * 3)
-                    st.sentAt = nil
-                    D.slotNetDrop += 1
-                end
-                if not (st and st.cool and now < st.cool) and not (st and st.sentAt) then
-                    local okp, p = pcall(function() return o:GetPivot().Position end)
-                    if okp and p then
-                        local dist = (origin - p).Magnitude
-                        if dist <= C.SlotNear then
-                            table.insert(list, {
-                                id = id, dist = dist,
-                                t = (target and target.id == id) and 1 or 0,
-                            })
-                        end
+            if st and st.sentAt and now - st.sentAt >= 1.2 then
+                st.fails = (st.fails or 0) + 1
+                st.cool  = now + math.min(20, 3 + st.fails * 3)
+                st.sentAt = nil
+                D.slotNetDrop += 1
+            end
+            local mem = contMem[id]
+            local stale = not (mem and mem.countAt and now - mem.countAt < 2)
+            if stale and not (st and st.sentAt) and not (st and st.cool and now < st.cool) then
+                local pos = containerPos(o)
+                if pos then
+                    local dist = (origin - pos).Magnitude
+                    if dist <= C.SlotNear then
+                        local score = dist - ((id == lookId and now - lookAt < 2) and 1000 or 0)
+                        if not bestScore or score < bestScore then bestId, bestScore = id, score end
                     end
                 end
             end
         end
     end
-    table.sort(list, function(a, b)
-        if a.t ~= b.t then return a.t > b.t end
-        return a.dist < b.dist
-    end)
-    for i = 1, math.min(#list, C.SlotBurst) do
-        local id = list[i].id
-        slotState[id] = { sentAt = now }
-        local ok = pcall(function() Net.fire('ContainerCount', id) end)
+    if bestId and sendTokens >= 1 then
+        sendTokens -= 1
+        local st = slotState[bestId] or {}
+        st.sentAt = now
+        slotState[bestId] = st
+        local ok = pcall(function() Net.fire('ContainerCount', bestId) end)
         if ok then D.slotNetSent += 1 else D.slotNetFail += 1 end
     end
 end
-
+ 
 local function readRaw(o, data)
     if data.kind == 'turret' or data.kind == 'container' then
         data.hp            = statAny(o, { 'Health','HP','CurrentHealth','Hp' })
@@ -682,12 +732,21 @@ local function readRaw(o, data)
         data.range         = stat(o, 'RangeStuds')
         data.containerId   = stat(o, 'ContainerId')
         local now = os.clock()
+        if typeof(data.containerId) == 'number' and data.kind == 'container' then
+            idIndex[data.containerId] = o
+        end
         if not data.slotsAt or now - data.slotsAt >= 0.25 then
             data.slotsAt = now
-            local occ, cap, src = resolveSlots(o)
-            data.slots = occ; data.capacity = cap; data.slotSource = src
-            if src then D.slotResolved += 1
+            local occ, cap, src, age = resolveSlots(o)
+            data.slots = occ; data.capacity = cap; data.slotSource = src; data.slotAge = age
+            local mem = typeof(data.containerId) == 'number' and contMem[data.containerId] or nil
+            data.items = mem and mem.items or nil
+            data.itemsAge = (mem and mem.itemsAt) and (now - mem.itemsAt) or nil
+            if src == 'server' then D.slotResolved += 1
             elseif data.kind == 'container' then D.slotMissing += 1 end
+            data.stationStatus   = stat(o, 'StationStatus')
+            data.stationProgress = stat(o, 'StationProgress')
+            data.fuelSeconds     = stat(o, 'FuelSeconds')
         end
         data.owner   = stat(o, 'PlacedBy') or stat(o, 'Owner')
         data.ownerId = ownerTribeId(o)
@@ -707,7 +766,8 @@ local function readRaw(o, data)
         data.diet     = reg and reg.diet or nil
         data.tameable = reg and reg.tameable == 'Yes' or false
         data.class    = creatureClass(o)
-        data.owner    = o:GetAttribute('Owner') or o:GetAttribute('TribeId')
+        data.owner    = o:GetAttribute('OwnerName')
+        data.tameName = o:GetAttribute('TameName')
         data.visual   = o
         local h = o:FindFirstChildOfClass('Humanoid')
         if h then data.hp = h.Health; data.maxhp = h.MaxHealth end
@@ -725,7 +785,7 @@ local function readRaw(o, data)
         data.visual = o
     end
 end
-
+ 
 local function read(o, data)
     local ok, err = pcall(readRaw, o, data)
     if not ok then
@@ -733,55 +793,50 @@ local function read(o, data)
         log('ERROR', 'read: '..tostring(err))
     end
 end
-
+ 
 local function colorFor(kind, category)
     if kind == 'player'   then return Colors.player end
     if kind == 'npc'      then return Colors.npc end
-    if kind == 'creature' then return Colors.wild end
-    if kind == 'turret'   then
-        if category == 'HeavyTurrets' then return Colors.heavyturret end
-        if category == 'Ballistas'    then return Colors.ballista end
-        return Colors.autoturret
-    end
-    return Colors.container
+    if kind == 'creature' then return Colors.wild end  -- recoloured per class every frame
+    if kind == 'turret'   then return Colors[TurretColorKey[category] or 't_Other'] end
+    return Colors[ContainerColorKey[category] or 'container']
 end
-
+ 
 --==================================================================
---  GUI SKELETON
+--  OVERLAY SKELETON (ESP labels, boxes, status line, FOV ring)
+--  The menu itself is the library window built further down.
 --==================================================================
 local GUI = new('ScreenGui', playerGui, {
-    Name = 'MNGOV48',
+    Name = 'MNGO',
     ResetOnSpawn = false,
     IgnoreGuiInset = true,
     DisplayOrder = 100,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 })
-
+ 
+local teardown -- assigned near the end, once everything it undoes exists
 GUI.Destroying:Connect(function()
-    running = false
-    if demoTarget then demoTarget:Destroy(); demoTarget = nil end
-    for _, c in ipairs(connections) do c:Disconnect() end
-    table.clear(connections); table.clear(tracked)
+    if teardown then teardown() else running = false end
 end)
-
+ 
 local overlay = frame(GUI, {
     Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 1,
 })
-
+ 
 local statusHolder = frame(overlay, {
     Position = UDim2.fromOffset(14, 12), Size = UDim2.fromOffset(620, 22),
     BackgroundTransparency = 1, ZIndex = 3,
 })
 local status = text(statusHolder, {
     Size = UDim2.fromScale(1, 1),
-    TextColor3 = Palette.accent,
+    TextColor3 = Colors.fov,
     TextStrokeTransparency = 0.3,
     TextStrokeColor3 = Color3.new(0, 0, 0),
     TextSize = 13, Font = FontBold,
-    Text = 'MNGO  //  V48  //  initializing',
+    Text = 'MNGO  //  V49.1  //  initializing',
     TextWrapped = false,
 })
-
+ 
 local fovRing = frame(overlay, {
     AnchorPoint = Vector2.new(0.5, 0.5),
     Position    = UDim2.fromScale(0.5, 0.5),
@@ -791,714 +846,450 @@ local fovRing = frame(overlay, {
 })
 round(fovRing, 9999)
 local fovStroke = new('UIStroke', fovRing, { Thickness = 1, Color = Colors.fov })
-
---------------------------------------------------------------------
--- Main menu panel
---------------------------------------------------------------------
-local menu = frame(GUI, {
-    Size = UDim2.fromOffset(620, 450),
-    Position = UDim2.new(0.5, -310, 0.5, -225),
-    BackgroundColor3 = Palette.bg,
-    ZIndex = 20, ClipsDescendants = true, Active = true,
+ 
+ 
+--==================================================================
+--  MENU (library window)
+--  Every setting keeps its V48 key: the element index IS the key in C /
+--  Colors, and OnChanged writes the element value back into C / Colors.
+--  SaveManager serialises the elements, so configs persist all of it.
+--==================================================================
+local Window = Library:CreateWindow({
+    Title = 'MNGO',
+    Footer = 'V49.1  //  PRIMAL: Evolved',
+    Icon = 95816097006870,
+    NotifySide = 'Right',
+    ShowCustomCursor = true,
 })
-round(menu, 10)
-stroke(menu, Palette.border, 1)
-
--- dot-pattern backdrop
-local dotLayer = frame(menu, {
-    Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
-    ZIndex = 21, ClipsDescendants = true,
-})
-do
-    local rng = Random.new(1337)
-    for i = 1, 90 do
-        local sz = rng:NextInteger(1, 3)
-        local d = new('Frame', dotLayer, {
-            Size = UDim2.fromOffset(sz, sz),
-            Position = UDim2.fromScale(rng:NextNumber(0.01, 0.99), rng:NextNumber(0.01, 0.99)),
-            BackgroundColor3 = Palette.dot,
-            BackgroundTransparency = rng:NextNumber(0.35, 0.82),
-            BorderSizePixel = 0, ZIndex = 21,
-        })
-        round(d, sz)
-    end
-end
-
--- faint purple radial glow via gradient on an inner frame
-local glow = frame(menu, {
-    Size = UDim2.fromScale(1, 1),
-    BackgroundColor3 = Palette.accent,
-    BackgroundTransparency = 0.94,
-    ZIndex = 22,
-})
-new('UIGradient', glow, {
-    Transparency = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0.85),
-        NumberSequenceKeypoint.new(0.6, 0.97),
-        NumberSequenceKeypoint.new(1, 1),
-    }),
-    Rotation = 45,
-})
-
--- header
-local header = frame(menu, {
-    Size = UDim2.new(1, 0, 0, 56),
-    BackgroundColor3 = Palette.panel, Active = true, ZIndex = 23,
-})
-text(header, {
-    Position = UDim2.fromOffset(20, 8),
-    Size = UDim2.fromOffset(400, 22),
-    Text = 'MNGO  //  V48',
-    TextSize = 18, Font = FontBold,
-    TextColor3 = Palette.text,
-    ZIndex = 24,
-})
-text(header, {
-    Position = UDim2.fromOffset(20, 30),
-    Size = UDim2.fromOffset(400, 18),
-    Text = 'silent aim · mouse binds · saved presets · graphics ini',
-    TextColor3 = Palette.muted,
-    TextSize = 11, Font = Font,
-    ZIndex = 24,
-})
-local close = button(header, {
-    Size = UDim2.fromOffset(28, 28),
-    Position = UDim2.new(1, -40, 0, 14),
-    BackgroundColor3 = Palette.field,
-    Text = '×', TextSize = 18,
-    ZIndex = 24,
-})
-round(close, 6)
-connect(close.Activated, function() menu.Visible = false end)
-
-local headerLine = frame(menu, {
-    Position = UDim2.fromOffset(0, 56), Size = UDim2.new(1, 0, 0, 1),
-    BackgroundColor3 = Palette.accent, BackgroundTransparency = 0.5, ZIndex = 24,
-})
-
--- sidebar
-local sidebar = frame(menu, {
-    Position = UDim2.fromOffset(0, 57),
-    Size = UDim2.new(0, 132, 1, -57),
-    BackgroundColor3 = Palette.panel, ZIndex = 23,
-})
-new('UIListLayout', sidebar, {
-    Padding = UDim.new(0, 4),
-    SortOrder = Enum.SortOrder.LayoutOrder,
-    HorizontalAlignment = Enum.HorizontalAlignment.Center,
-    FillDirection = Enum.FillDirection.Vertical,
-})
-new('UIPadding', sidebar, { PaddingTop = UDim.new(0, 12) })
-
-local sideDivider = frame(menu, {
-    Position = UDim2.fromOffset(132, 57), Size = UDim2.new(0, 1, 1, -57),
-    BackgroundColor3 = Palette.border, BackgroundTransparency = 0.5, ZIndex = 24,
-})
-
--- content area
-local content = frame(menu, {
-    Position = UDim2.fromOffset(142, 68),
-    Size = UDim2.new(1, -152, 1, -84),
-    BackgroundTransparency = 1, ZIndex = 23,
-})
-local footer = text(menu, {
-    Position = UDim2.new(0, 142, 1, -20),
-    Size = UDim2.new(1, -152, 0, 16),
-    Text = 'end: unload  ·  bind page accepts keys or mouse',
-    TextColor3 = Palette.muted, TextSize = 10, ZIndex = 23,
-    TextWrapped = false,
-})
-
-local pages, tabs = {}, {}
-local function page(name)
-    local tab = button(sidebar, {
-        Size = UDim2.new(1, -16, 0, 30),
-        Text = name,
-        BackgroundColor3 = Palette.field,
-        TextSize = 12, Font = FontBold,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        ZIndex = 24,
-    })
-    round(tab, 6)
-    new('UIPadding', tab, { PaddingLeft = UDim.new(0, 12) })
-    tabs[name] = tab
-
-    local p = new('ScrollingFrame', content, {
-        Size = UDim2.fromScale(1, 1),
-        BackgroundTransparency = 1, BorderSizePixel = 0,
-        ScrollBarThickness = 3,
-        ScrollBarImageColor3 = Palette.accent,
-        CanvasSize = UDim2.new(),
-        AutomaticCanvasSize = Enum.AutomaticSize.Y,
-        ScrollingDirection = Enum.ScrollingDirection.Y,
-        Visible = false, ZIndex = 23,
-    })
-    new('UIListLayout', p, {
-        Padding = UDim.new(0, 6),
-        SortOrder = Enum.SortOrder.LayoutOrder,
-    })
-    new('UIPadding', p, { PaddingRight = UDim.new(0, 6) })
-    pages[name] = p
-
-    connect(tab.Activated, function()
-        for k, v in pairs(pages) do
-            v.Visible = (k == name)
-            tabs[k].BackgroundColor3 = (k == name) and Palette.accent2 or Palette.field
-        end
+ 
+local Tabs = {
+    ESP          = Window:AddTab('ESP',        'eye'),
+    Combat       = Window:AddTab('Combat',     'crosshair'),
+    Movement     = Window:AddTab('Movement',   'move'),
+    Graphics     = Window:AddTab('Graphics',   'monitor'),
+    Config       = Window:AddTab('Config',     'sliders-horizontal'),
+    ['UI Settings'] = Window:AddTab('UI Settings', 'settings'),
+}
+ 
+-- gfx toggles can fire several times in a row (config load, reset); run the
+-- sweep / reapply once per frame batch instead of once per toggle
+local gfxQueued = false
+local function queueGfx()
+    if gfxQueued then return end
+    gfxQueued = true
+    task.defer(function()
+        gfxQueued = false
+        if running and gfxRefresh then protect('gfxRefresh', gfxRefresh) end
     end)
-    return p
 end
-
-local overlayPage  = page('Overlay')
-local combatPage   = page('Combat')
-local movePage     = page('Movement')
-local contPage     = page('Containers')
-local graphicsPage = page('Graphics')
-local configPage   = page('Config')
-
-overlayPage.Visible = true
-tabs.Overlay.BackgroundColor3 = Palette.accent2
-
---------------------------------------------------------------------
--- Controls
---------------------------------------------------------------------
-local function sectionHeader(p, text_)
-    local lbl = text(p, {
-        Size = UDim2.new(1, -6, 0, 20),
-        Text = string.upper(text_),
-        TextColor3 = Palette.accent,
-        TextSize = 11, Font = FontBold,
-        LayoutOrder = #p:GetChildren(),
-    })
-    new('UIPadding', lbl, { PaddingLeft = UDim.new(0, 2), PaddingTop = UDim.new(0, 6) })
-    return lbl
-end
-
-local function row(p, h, color)
-    local r = frame(p, {
-        Size = UDim2.new(1, -6, 0, h),
-        BackgroundColor3 = color or Palette.panel,
-        LayoutOrder = #p:GetChildren(),
-    })
-    round(r, 6)
-    return r
-end
-
-local function toggle(p, label, key)
-    local r = row(p, 30)
-    text(r, {
-        Position = UDim2.fromOffset(12, 0),
-        Size = UDim2.new(1, -60, 1, 0),
-        Text = label, TextSize = 12,
-        TextWrapped = false,
-    })
-    local b = button(r, {
-        Position = UDim2.new(1, -46, 0.5, -9),
-        Size = UDim2.fromOffset(36, 18),
-        Text = '', BackgroundColor3 = Palette.field,
-    })
-    round(b, 9)
-    local dot = frame(b, { Size = UDim2.fromOffset(14, 14), BackgroundColor3 = Palette.text })
-    round(dot, 7)
-    local function refresh()
-        b.BackgroundColor3 = C[key] and Palette.accent or Palette.border
-        dot.Position = UDim2.fromOffset(C[key] and 20 or 2, 2)
-    end
-    connect(b.Activated, function() C[key] = not C[key]; refresh() end)
-    table.insert(refreshControls, refresh)
-    refresh()
-    return r
-end
-
-local function slider(p, label, key, min, max, step, suffix)
-    local r = row(p, 46)
-    text(r, {
-        Position = UDim2.fromOffset(12, 3),
-        Size = UDim2.new(1, -110, 0, 18),
-        Text = label, TextSize = 12,
-        TextWrapped = false,
-    })
-    local value = text(r, {
-        Position = UDim2.new(1, -100, 0, 3),
-        Size = UDim2.fromOffset(90, 18),
-        TextXAlignment = Enum.TextXAlignment.Right,
-        TextColor3 = Palette.accent,
-        TextSize = 12, Font = FontBold,
-        TextWrapped = false,
-    })
-    local track = frame(r, {
-        Position = UDim2.fromOffset(12, 28),
-        Size = UDim2.new(1, -24, 0, 6),
-        BackgroundColor3 = Palette.border, Active = true,
-    })
-    round(track, 3)
-    local fill = frame(track, { Size = UDim2.fromScale(0, 1), BackgroundColor3 = Palette.accent })
-    round(fill, 3)
-    local knob = frame(track, {
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Size = UDim2.fromOffset(12, 12),
-        BackgroundColor3 = Palette.text,
-    })
-    round(knob, 6)
-    local hit = button(r, {
-        Position = UDim2.fromOffset(8, 22),
-        Size = UDim2.new(1, -16, 0, 22),
-        BackgroundTransparency = 1, Text = '',
-    })
-    local function refresh()
-        local f = (C[key] - min) / (max - min)
-        fill.Size = UDim2.fromScale(f, 1)
-        knob.Position = UDim2.fromScale(f, 0.5)
-        value.Text = (step < 1 and string.format('%.1f', C[key]) or tostring(C[key]))..(suffix or '')
-    end
-    local function setX(x)
-        local f = math.clamp((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
-        C[key] = math.clamp(min + math.floor(f * (max - min) / step + 0.5) * step, min, max)
-        refresh()
-    end
-    connect(hit.InputBegan, function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
-            activeSlider = { input = input, set = setX }
-            setX(input.Position.X)
-        end
-    end)
-    table.insert(refreshControls, refresh)
-    refresh()
-end
-
--- cycle control: shows a label and the current option, click cycles through.
--- options is an array of { value = any, label = string }; selected is matched
--- by value against C[key].
-local function cycle(p, label, key, options, onChange)
-    local r = row(p, 30)
-    text(r, {
-        Position = UDim2.fromOffset(12, 0),
-        Size = UDim2.new(1, -120, 1, 0),
-        Text = label, TextSize = 12,
-        TextWrapped = false,
-    })
-    local b = button(r, {
-        Position = UDim2.new(1, -108, 0.5, -10),
-        Size = UDim2.fromOffset(100, 20),
-        BackgroundColor3 = Palette.field,
-        Text = '', TextSize = 11, Font = FontBold,
-    })
-    round(b, 5)
-    local function indexOf(v)
-        for i, opt in ipairs(options) do
-            if opt.value == v then return i end
-        end
-        return 1
-    end
-    local function refresh()
-        local i = indexOf(C[key])
-        b.Text = options[i].label
-    end
-    connect(b.Activated, function()
-        local i = indexOf(C[key])
-        i = (i % #options) + 1
-        C[key] = options[i].value
-        refresh()
+ 
+local function addToggle(box, key, label, tooltip, onChange)
+    local t = box:AddToggle(key, { Text = label, Default = Defaults[key], Tooltip = tooltip })
+    t:OnChanged(function()
+        C[key] = Toggles[key].Value
         if onChange then onChange() end
     end)
-    table.insert(refreshControls, refresh)
-    refresh()
+    return t
 end
-
-local function bindRow(p, label, action)
-    local r = row(p, 28)
-    text(r, {
-        Position = UDim2.fromOffset(12, 0),
-        Size = UDim2.new(1, -108, 1, 0),
-        Text = label, TextSize = 12,
-        TextWrapped = false,
+ 
+local function addSlider(box, key, label, min, max, rounding, suffix, tooltip)
+    box:AddSlider(key, {
+        Text = label, Default = Defaults[key],
+        Min = min, Max = max, Rounding = rounding,
+        Suffix = suffix or '', Tooltip = tooltip,
     })
-    local b = button(r, {
-        Position = UDim2.new(1, -98, 0.5, -10),
-        Size = UDim2.fromOffset(90, 20),
-        BackgroundColor3 = Palette.field,
-        Text = bindName(Binds[action]),
-        TextSize = 11, Font = FontBold,
-    })
-    round(b, 5)
-    bindLabels[action] = b
-    connect(b.Activated, function()
-        capturing = action
-        b.Text = 'press key / mouse'
-        b.BackgroundColor3 = Palette.accent
+    Options[key]:OnChanged(function()
+        local v = Options[key].Value
+        if rounding == 0 then v = math.floor(v + 0.5) end
+        C[key] = v
     end)
 end
-
-local function actionButton(p, label, color, cb)
-    local r = row(p, 32, Palette.panel)
-    local b = button(r, {
-        Size = UDim2.fromScale(1, 1),
-        BackgroundColor3 = color or Palette.field,
-        Text = label, TextSize = 12,
+ 
+-- single-select dropdown whose string value is mirrored into C[key]
+local function addDropdown(box, key, label, values, tooltip)
+    box:AddDropdown(key, {
+        Values = values, Default = table.find(values, Defaults[key]) or 1,
+        Multi = false, Text = label, Tooltip = tooltip,
     })
-    round(b, 6)
-    connect(b.Activated, cb)
-    return b
-end
-
---==================================================================
---  OVERLAY PAGE
---==================================================================
-sectionHeader(overlayPage, 'main')
-toggle(overlayPage, 'Enable overlay',              'Enabled')
-toggle(overlayPage, 'Compact labels',              'Compact')
-toggle(overlayPage, 'Players',                     'Players')
-toggle(overlayPage, 'NPCs',                        'NPCs')
-toggle(overlayPage, 'Creatures',                   'Creatures')
-toggle(overlayPage, 'Containers',                  'Containers')
-toggle(overlayPage, 'Turrets',                     'Turrets')
-
-sectionHeader(overlayPage, 'creatures')
-cycle(overlayPage, 'Show', 'CreatureMode', {
-    { value = 1, label = 'both' },
-    { value = 2, label = 'wild only' },
-    { value = 3, label = 'tamed only' },
-})
-slider(overlayPage, 'Minimum level', 'MinCreatureLevel', 0, 300, 5, '')
-
-sectionHeader(overlayPage, 'rendering')
-toggle(overlayPage, 'Through walls',               'ThroughWalls')
-toggle(overlayPage, 'Require line of sight',       'RequireLOS')
-toggle(overlayPage, 'Only when on screen',         'OnlyOnScreen')
-toggle(overlayPage, 'Corner boxes',                'Boxes')
-toggle(overlayPage, 'Box fill',                    'BoxFill')
-toggle(overlayPage, 'Health bars',                 'HealthBars')
-toggle(overlayPage, 'Text outline',                'Outline')
-toggle(overlayPage, 'Use category colour on text', 'TextUsesCategory')
-toggle(overlayPage, 'Status bar (top left)',       'Status')
-
-sectionHeader(overlayPage, 'detail text')
-toggle(overlayPage, 'Health values',   'Health')
-toggle(overlayPage, 'Distance',        'Distance')
-toggle(overlayPage, 'Ammo count',      'Ammo')
-toggle(overlayPage, 'Slot occupancy',  'Slots')
-toggle(overlayPage, 'Capacity percent','Occupancy')
-toggle(overlayPage, 'Tribe / owner',   'Tribe')
-toggle(overlayPage, 'Placed by name',  'Owner')
-toggle(overlayPage, 'Use display names','DisplayNames')
-
-sectionHeader(overlayPage, 'filters')
-toggle(overlayPage, 'Hide own tribe',        'HideTribe')
-toggle(overlayPage, 'Hide allied tribes',    'HideAllies')
-toggle(overlayPage, 'Hide empty containers', 'HideEmpty')
-toggle(overlayPage, 'Hide full containers',  'HideFull')
-
---==================================================================
---  COMBAT PAGE
---==================================================================
-sectionHeader(combatPage, 'aim')
-toggle(combatPage, 'Aim assist',        'Aim')
-toggle(combatPage, 'Silent (no camera)','AimSilent')
-toggle(combatPage, 'Hold lock (camera)','AimLock')
-toggle(combatPage, 'Show FOV ring',     'ShowFov')
-toggle(combatPage, 'Prediction (lead)', 'AimPrediction')
-
-sectionHeader(combatPage, 'targets')
-toggle(combatPage, 'Aim at players',  'AimPlayers')
-toggle(combatPage, 'Aim at creatures','AimCreatures')
-toggle(combatPage, 'Include wild',    'AimWild')
-toggle(combatPage, 'Include tamed',   'AimTamed')
-toggle(combatPage, 'Sleepers only',   'AimSleepersOnly')
-
-sectionHeader(combatPage, 'tuning')
-slider(combatPage, 'FOV radius',  'AimRadius',  20, 1200, 10, ' studs')
-slider(combatPage, 'Stickiness',  'AimStickiness', 0, 2, 0.1, ' s')
-slider(combatPage, 'Min creature lvl', 'AimMinLevel', 0, 300, 5, '')
-
-text(combatPage, {
-    Size = UDim2.new(1, -6, 0, 60), LayoutOrder = #combatPage:GetChildren(),
-    TextColor3 = Palette.muted, TextSize = 11,
-    Text = canHook
-        and 'silent aim uses a __namecall hook: your weapon raycast is redirected to the target within fov; the camera stays put. fallback yaw used if the hook isn\'t allowed.'
-        or  'executor lacks hookmetamethod: silent aim falls back to character yaw and server input only.',
-})
-
---==================================================================
---  MOVEMENT PAGE
---==================================================================
-sectionHeader(movePage, 'fly')
-toggle(movePage, 'Fly',       'Fly')
-slider(movePage, 'Fly speed', 'FlySpeed', 10, 400, 5, '')
-
-sectionHeader(movePage, 'noclip')
-toggle(movePage, 'Noclip',           'Noclip')
-slider(movePage, 'Noclip walk speed','NoclipSpeed', 16, 400, 4, '')
-
-sectionHeader(movePage, 'phase')
-toggle(movePage, 'Phase structures', 'Phase')
-slider(movePage, 'Phase radius',     'PhaseRadius', 6, 40, 1, ' studs')
-
-text(movePage, {
-    Size = UDim2.new(1, -6, 0, 60), LayoutOrder = #movePage:GetChildren(),
-    TextColor3 = Palette.muted, TextSize = 11,
-    Text = 'wasd relative to camera · space up · left ctrl down · shift boost. phase drops collision in a radius and restores it once you leave.',
-})
-
---==================================================================
---  CONTAINERS PAGE
---==================================================================
-sectionHeader(contPage, 'filters')
-toggle(contPage, 'Hide empty containers',     'HideEmpty')
-toggle(contPage, 'Hide full containers',      'HideFull')
-toggle(contPage, 'Hide unknown slot counts',  'HideUnknownSlots')
-
-sectionHeader(contPage, 'syncing')
-toggle(contPage, 'Live slot sync (server)', 'SlotPoll')
-slider(contPage, 'Slot sync radius',  'SlotNear',  10, 3000, 10, ' studs')
-slider(contPage, 'Requests per cycle','SlotBurst', 1, 30, 1, '')
-
-local containerStatus = text(contPage, {
-    Size = UDim2.new(1, -6, 0, 54), LayoutOrder = #contPage:GetChildren(),
-    TextColor3 = Palette.muted, TextSize = 11,
-    Text = 'cap pulled from BuildDefs config; occupancy comes from the server reply.',
-})
-
---==================================================================
---  GRAPHICS PAGE (ARK-ini style toggles)
---==================================================================
-local function gfxToggle(p, label, key)
-    local r = row(p, 30)
-    text(r, {
-        Position = UDim2.fromOffset(12, 0),
-        Size = UDim2.new(1, -60, 1, 0),
-        Text = label, TextSize = 12, TextWrapped = false,
-    })
-    local b = button(r, {
-        Position = UDim2.new(1, -46, 0.5, -9),
-        Size = UDim2.fromOffset(36, 18),
-        Text = '', BackgroundColor3 = Palette.field,
-    })
-    round(b, 9)
-    local dot = frame(b, { Size = UDim2.fromOffset(14, 14), BackgroundColor3 = Palette.text })
-    round(dot, 7)
-    local function refresh()
-        b.BackgroundColor3 = C[key] and Palette.accent or Palette.border
-        dot.Position = UDim2.fromOffset(C[key] and 20 or 2, 2)
-    end
-    connect(b.Activated, function()
-        C[key] = not C[key]
-        refresh()
-        protect('gfxRefresh', gfxRefresh)
+    Options[key]:OnChanged(function()
+        C[key] = Options[key].Value
     end)
-    table.insert(refreshControls, refresh); refresh()
 end
-
-sectionHeader(graphicsPage, 'pvp visibility')
-gfxToggle(graphicsPage, 'Hide grass / foliage',    'GfxHideGrass')
-gfxToggle(graphicsPage, 'Hide leaves / canopy',    'GfxHideLeaves')
-gfxToggle(graphicsPage, 'Hide trees / trunks',     'GfxHideTrees')
-gfxToggle(graphicsPage, 'Hide rocks / boulders',   'GfxHideRocks')
-gfxToggle(graphicsPage, 'Hide water',              'GfxHideWater')
-
-sectionHeader(graphicsPage, 'fps boost')
-gfxToggle(graphicsPage, 'No fog',        'GfxNoFog')
-gfxToggle(graphicsPage, 'No shadows',    'GfxNoShadows')
-gfxToggle(graphicsPage, 'Full bright',   'GfxFullBright')
-
-actionButton(graphicsPage, 'Restore everything (pve mode)', Palette.field, function()
-    gfxRestoreAll()
-    refreshAllControls()
-end)
-
-text(graphicsPage, {
-    Size = UDim2.new(1, -6, 0, 70), LayoutOrder = #graphicsPage:GetChildren(),
-    TextColor3 = Palette.muted, TextSize = 11,
-    Text = 'first toggle runs a one-time workspace sweep to classify parts; new parts spawned afterwards obey the toggles via DescendantAdded. restore button flips every graphics toggle off and re-applies. toggles persist in your preset.',
-})
-
---==================================================================
---  CONFIG PAGE
---==================================================================
-sectionHeader(configPage, 'hotkeys')
-bindRow(configPage, 'Open menu',       'Menu')
-bindRow(configPage, 'Open menu (alt)', 'MenuAlt')
-bindRow(configPage, 'Fly',             'Fly')
-bindRow(configPage, 'Phase structures','Phase')
-bindRow(configPage, 'Noclip',          'Noclip')
-bindRow(configPage, 'Aim assist',      'Aim')
-bindRow(configPage, 'Cycle aim mode',  'AimMode')
-bindRow(configPage, 'Unload',          'Unload')
-text(configPage, {
-    Size = UDim2.new(1, -6, 0, 28), LayoutOrder = #configPage:GetChildren(),
-    TextColor3 = Palette.muted, TextSize = 11,
-    Text = 'click a row then press any key or mouse button. escape cancels.',
-})
-actionButton(configPage, 'Reset hotkeys to defaults', Palette.field, function()
-    for action, b in pairs(DefaultBinds) do
-        Binds[action] = { key = b.key, mouse = b.mouse }
-        if bindLabels[action] then
-            bindLabels[action].Text = bindName(Binds[action])
-            bindLabels[action].BackgroundColor3 = Palette.field
-        end
-    end
-end)
-
-sectionHeader(configPage, 'display')
-slider(configPage, 'Text size',         'TextSize',     10, 40,   1,    ' px')
-slider(configPage, 'Render distance',   'MaxDistance',  200,50000,500,  ' studs')
-slider(configPage, 'Box thickness',     'BoxThickness', 1,  5,    1,    ' px')
-slider(configPage, 'Text opacity',      'TextOpacity',  25, 100,  5,    '%')
-slider(configPage, 'Fill opacity',      'FillOpacity',  0,  100,  5,    '%')
-slider(configPage, 'Max markers',       'MaxMarkers',   50, 2000, 50,   '')
-slider(configPage, 'Rescan interval',   'ScanInterval', 0.25,5,   0.25, ' s')
-slider(configPage, 'Data refresh',      'RefreshInterval', 0, 2, 0.1,   ' s')
-
-sectionHeader(configPage, 'preset')
-local presetStatus = text(configPage, {
-    Size = UDim2.new(1, -6, 0, 32), LayoutOrder = #configPage:GetChildren(),
-    TextColor3 = Palette.muted, TextSize = 11,
-    Text = canSave
-        and (loadedOk and 'preset loaded from disk · changes are not auto-saved, hit save below.'
-                       or 'no preset on disk yet · tweak things then hit save.')
-        or  'executor has no writefile / readfile · preset save not available.',
-})
-
-local saveRow = frame(configPage, {
-    Size = UDim2.new(1, -6, 0, 32), BackgroundTransparency = 1,
-    LayoutOrder = #configPage:GetChildren(),
-})
-new('UIListLayout', saveRow, {
-    FillDirection = Enum.FillDirection.Horizontal,
-    Padding = UDim.new(0, 6),
-    SortOrder = Enum.SortOrder.LayoutOrder,
-})
-local function flatBtn(parent, label, color, order)
-    local b = button(parent, {
-        Size = UDim2.new(0.5, -3, 1, 0),
-        BackgroundColor3 = color, Text = label, TextSize = 12,
-        LayoutOrder = order,
+ 
+-- attaches a colour picker (index 'Col_<key>') to a toggle or label; the
+-- picker value is written into the Colors table the renderer already reads
+local function addColor(owner, key, title)
+    local idx = 'Col_' .. key
+    owner:AddColorPicker(idx, { Default = DefaultColors[key], Title = title })
+    Options[idx]:OnChanged(function()
+        Colors[key] = Options[idx].Value
+        if key == 'fov' then fovStroke.Color = Colors.fov end
+    end)
+end
+ 
+-- keybind that drives its parent toggle (replaces the old bind capture rows)
+local function addToggleKey(toggle, idx, default, label)
+    toggle:AddKeyPicker(idx, {
+        Default = default, SyncToggleState = true, Mode = 'Toggle', Text = label,
     })
-    round(b, 6)
-    return b
 end
-local saveBtn  = flatBtn(saveRow, 'Save preset', Palette.accent, 1)
-local loadBtn  = flatBtn(saveRow, 'Load preset', Palette.field,  2)
-if not canSave then
-    saveBtn.AutoButtonColor = false; saveBtn.TextColor3 = Palette.muted
-    loadBtn.AutoButtonColor = false; loadBtn.TextColor3 = Palette.muted
-end
-
-local function refreshAllControls()
-    for _, fn in ipairs(refreshControls) do pcall(fn) end
-end
-
-connect(saveBtn.Activated, function()
-    if not canSave then presetStatus.Text = 'cannot save: executor lacks writefile.'; return end
-    local ok, err = saveConfig()
-    presetStatus.Text = ok and ('preset saved @ '..os.date('%H:%M:%S'))
-                            or ('save failed: '..tostring(err))
-end)
-connect(loadBtn.Activated, function()
-    if not canSave then presetStatus.Text = 'cannot load: executor lacks readfile.'; return end
-    local ok, err = loadConfig()
-    refreshAllControls()
-    for action, b in pairs(bindLabels) do b.Text = bindName(Binds[action]) end
-    protect('gfx-reload', function() gfxRefresh() end)
-    presetStatus.Text = ok and ('preset loaded @ '..os.date('%H:%M:%S'))
-                            or ('load failed: '..tostring(err))
-end)
-actionButton(configPage, 'Reset all settings to defaults', Palette.field, function()
-    for k, v in pairs(Defaults) do C[k] = v end
-    protect('gfx-reset', function() gfxRestoreAll() end)
-    refreshAllControls()
-    presetStatus.Text = 'settings reset · not saved.'
-end)
-
-sectionHeader(configPage, 'accent colour')
-local accentRow = frame(configPage, {
-    Size = UDim2.new(1, -6, 0, 32), BackgroundTransparency = 1,
-    LayoutOrder = #configPage:GetChildren(),
-})
-new('UIListLayout', accentRow, {
-    FillDirection = Enum.FillDirection.Horizontal,
-    Padding = UDim.new(0, 6),
-})
-local AccentOptions = {
-    Color3.fromRGB(168, 85,247), -- violet
-    Color3.fromRGB(139, 92,246), -- indigo
-    Color3.fromRGB(217, 70,239), -- fuchsia
-    Color3.fromRGB( 56,189,248), -- sky
-    Color3.fromRGB( 34,197, 94), -- emerald
-    Color3.fromRGB(239, 68, 68), -- red
-    Color3.fromRGB(250,204, 21), -- amber
+ 
+local HotkeyDefaults = {
+    FlyKey    = { 'F',   'Toggle' },
+    PhaseKey  = { 'G',   'Toggle' },
+    FreecamKey= { 'P',   'Toggle' },
+    NoclipKey = { 'N',   'Toggle' },
+    AimKey    = { 'X',   'Toggle' },
+    AimModeKey= { 'R',   'Press'  },
+    UnloadKey = { 'End', 'Press'  },
 }
-local function applyAccent(col)
-    Palette.accent = col
-    Palette.accent2 = Color3.new(col.R * 0.85, col.G * 0.85, col.B * 0.85)
-    Colors.fov = col
-    fovStroke.Color = col
-    status.TextColor3 = col
-    headerLine.BackgroundColor3 = col
-    glow.BackgroundColor3 = col
-    for name, t in pairs(tabs) do
-        if pages[name].Visible then t.BackgroundColor3 = Palette.accent2 end
+ 
+--------------------------------------------------------------------
+-- ESP  (grouped by kind; every type has its own toggle and colour picker)
+--------------------------------------------------------------------
+do
+    -- left column: what is drawn
+    local espGeneral = Tabs.ESP:AddLeftGroupbox('General')
+    addToggle(espGeneral, 'Enabled', 'Enable ESP')
+    addToggle(espGeneral, 'Compact', 'Compact labels', 'one-line labels, drops distance / stats clutter')
+    addToggle(espGeneral, 'Status',  'Status bar (top left)')
+ 
+    local espPeople = Tabs.ESP:AddLeftGroupbox('Players & NPCs')
+    addColor(addToggle(espPeople, 'Players', 'Players'), 'player', 'Player colour')
+    addColor(addToggle(espPeople, 'NPCs',    'NPCs'),    'npc',    'NPC colour')
+ 
+    local espCreatures = Tabs.ESP:AddLeftGroupbox('Creatures')
+    addToggle(espCreatures, 'Creatures', 'Creatures (master)', 'off hides every creature, wild and tamed')
+    addColor(addToggle(espCreatures, 'ShowWild',  'Wild creatures (orange)',  'creatures with no owner'), 'wild', 'Wild creature colour')
+    addColor(addToggle(espCreatures, 'ShowTamed', 'Your tames (red)', 'tames owned by you or your tribe'), 'tamed', 'Own tame colour')
+    addColor(addToggle(espCreatures, 'ShowEnemyTames', "Other tribes' tames (purple)", 'tames owned by someone else'), 'enemy', 'Enemy tame colour')
+    addSlider(espCreatures, 'MinCreatureLevel', 'Minimum level', 0, 300, 0, '', 'hide creatures below this level')
+ 
+    local espContainers = Tabs.ESP:AddLeftGroupbox('Containers')
+    addToggle(espContainers, 'Containers', 'Containers (master)', 'off hides every container type below')
+    for _, c in ipairs(ContainerCats) do
+        addColor(addToggle(espContainers, 'Show_' .. c[1], c[2]), c[3], c[2] .. ' colour')
     end
-    refreshAllControls()
-end
-for i, col in ipairs(AccentOptions) do
-    local b = button(accentRow, {
-        Size = UDim2.new(0, 36, 1, 0),
-        BackgroundColor3 = col, Text = '',
-        LayoutOrder = i,
+    espContainers:AddDivider()
+    addToggle(espContainers, 'HideEmpty',        'Hide empty containers')
+    addToggle(espContainers, 'HideFull',         'Hide full containers')
+    addToggle(espContainers, 'HideUnknownSlots', 'Hide never-scanned boxes line', "hides the 'not scanned' line for boxes the server has not answered yet")
+    addToggle(espContainers, 'ShowContents', 'Show contents', 'item list, captured while a box is open in your inventory')
+    addSlider(espContainers, 'ContentLines', 'Content lines', 1, 15, 0, '', 'how many item lines to show per box')
+ 
+    local espTurrets = Tabs.ESP:AddLeftGroupbox('Turrets')
+    addToggle(espTurrets, 'Turrets', 'Turrets (master)', 'off hides every turret type below')
+    for _, c in ipairs(TurretCats) do
+        addColor(addToggle(espTurrets, 'ShowT_' .. c[1], c[2]), c[3], c[2] .. ' colour')
+    end
+ 
+    -- right column: how it is drawn
+    local espFilters = Tabs.ESP:AddRightGroupbox('Team filters')
+    addToggle(espFilters, 'HideTribe',  'Hide own tribe')
+    addToggle(espFilters, 'HideAllies', 'Hide allied tribes')
+ 
+    local espRender = Tabs.ESP:AddRightGroupbox('Rendering')
+    addToggle(espRender, 'ThroughWalls', 'Through walls')
+    addToggle(espRender, 'RequireLOS',   'Require line of sight', 'only applies while Through walls is off')
+    addToggle(espRender, 'OnlyOnScreen', 'Only when on screen')
+    addToggle(espRender, 'Boxes',        'Corner boxes')
+    addToggle(espRender, 'BoxFill',      'Box fill')
+    do
+        local t = addToggle(espRender, 'HealthBars', 'Health bars')
+        addColor(t, 'barGood', 'Health bar (full)')
+        addColor(t, 'barBad',  'Health bar (empty)')
+    end
+    addToggle(espRender, 'Outline', 'Text outline')
+    addColor(addToggle(espRender, 'TextUsesCategory', 'Use type colour on text',
+        'off = all text uses the Text colour picker'), 'text', 'Text colour')
+ 
+    local espDetail = Tabs.ESP:AddRightGroupbox('Label details')
+    addToggle(espDetail, 'Health',       'Health values')
+    addToggle(espDetail, 'Distance',     'Distance')
+    addToggle(espDetail, 'Tribe',        'Tribe name')
+    addToggle(espDetail, 'DisplayNames', 'Use display names')
+    espDetail:AddDivider()
+    addToggle(espDetail, 'Ammo',         'Ammo count (turrets / ammo boxes)')
+    addToggle(espDetail, 'Slots',        'Slot occupancy')
+    addToggle(espDetail, 'Occupancy',    'Capacity percent')
+    addToggle(espDetail, 'Owner',        'Placed by name')
+ 
+    local espAppearance = Tabs.ESP:AddRightGroupbox('Appearance')
+    addSlider(espAppearance, 'TextSize',        'Text size',       10,   40,    0, ' px')
+    addSlider(espAppearance, 'TextOpacity',     'Text opacity',    25,   100,   0, '%')
+    addSlider(espAppearance, 'BoxThickness',    'Box thickness',   1,    5,     0, ' px')
+    addSlider(espAppearance, 'FillOpacity',     'Fill opacity',    0,    100,   0, '%')
+    addSlider(espAppearance, 'MaxDistance',     'Render distance', 200,  50000, 0, ' studs')
+    addSlider(espAppearance, 'MaxMarkers',      'Max markers',     50,   2000,  0, '')
+    addSlider(espAppearance, 'ScanInterval',    'Rescan interval', 0.25, 5,     2, ' s')
+    addSlider(espAppearance, 'RefreshInterval', 'Data refresh',    0.05, 2,     2, ' s')
+ 
+    local espSync = Tabs.ESP:AddRightGroupbox('Container sync')
+    addToggle(espSync, 'SlotPoll', 'Live slot sync (server)')
+    -- Balance.Inventory.InteractReach = 10 studs (measured to the box surface) + server slack
+    -- 0.5 + 16 * ping(max 0.3 s) = up to ~15.3 studs.  Requests beyond that get no reply
+    -- (checked live: nothing came back from boxes 134 and 299 studs away).  The slider is
+    -- measured to the box centre, so large boxes need a little extra; 24 is the useful cap.
+    addSlider(espSync, 'SlotNear',  'Slot sync reach',   6, 24, 0, ' studs',
+        'server limit: 10 studs to the box surface plus ping slack (up to about 15). farther boxes never answer')
+    containerStatusLabel = espSync:AddLabel('ContainerStatus', {
+        Text = 'slot counts: server answers within ~10 studs. contents: open a box once. both stay on the ESP with their age.',
+        DoesWrap = true,
     })
-    round(b, 6)
-    connect(b.Activated, function() applyAccent(col) end)
 end
-
-sectionHeader(configPage, 'diagnostics')
-local diag = text(configPage, {
-    Size = UDim2.new(1, -6, 0, 160), LayoutOrder = #configPage:GetChildren(),
-    TextColor3 = Palette.muted, TextSize = 11,
-    Text = 'collecting data…', TextYAlignment = Enum.TextYAlignment.Top,
+ 
+--------------------------------------------------------------------
+-- COMBAT  (aimbot)
+--------------------------------------------------------------------
+do
+    local cbAim = Tabs.Combat:AddLeftGroupbox('Aimbot')
+    addToggleKey(
+        addToggle(cbAim, 'Aim', 'Enable aimbot',
+            'master switch. use the key box next to it to bind a key; right-click the key box to pick Toggle / Hold / Always'),
+        'AimKey', HotkeyDefaults.AimKey[1], 'Aimbot')
+    addDropdown(cbAim, 'AimMode', 'Mode', AimModeNames,
+        'Silent: weapon raycast is redirected to the target while you fire, camera stays put.  Lock: camera glides onto the target.  Snap: one flick toward the target when you click.')
+    addDropdown(cbAim, 'AimPart', 'Target part', AimPartNames,
+        'which part of the target to aim at. players use their R15 parts; creatures use their Hitbox box (head = front-top of the box, see notes)')
+    addSlider(cbAim, 'AimSmooth', 'Smoothness', 0, 95, 0, '%',
+        'Lock mode only. 0 = instant snap onto the target, higher = slower and more gradual')
+    addDropdown(cbAim, 'AimActivation', 'Lock active when', AimActivationNames,
+        'Lock mode only: when the camera is allowed to move')
+    addToggle(cbAim, 'AimTurnBody', 'Turn character with camera', 'Lock mode: also yaws your character toward the target')
+    cbAim:AddLabel('Cycle mode key'):AddKeyPicker('AimModeKey', {
+        Default = HotkeyDefaults.AimModeKey[1], Mode = 'Press', NoUI = true, Text = 'Cycle aim mode',
+        Callback = function()
+            local cur = table.find(AimModeNames, Options.AimMode.Value) or 1
+            Options.AimMode:SetValue(AimModeNames[cur % #AimModeNames + 1])
+        end,
+    })
+    cbAim:AddLabel(
+        canHook
+            and 'silent aim uses a __namecall hook: your weapon raycast is redirected to the target within the fov; the camera stays put. fallback yaw is used if the hook is not allowed.'
+            or  'executor lacks hookmetamethod: silent aim falls back to character yaw and server input only.',
+        true
+    )
+ 
+    local cbRange = Tabs.Combat:AddLeftGroupbox('Range & FOV')
+    addSlider(cbRange, 'AimFov', 'FOV', 5, 90, 0, ' deg', 'angle from the crosshair a target must be inside')
+    addSlider(cbRange, 'AimMaxDistance', 'Max distance', 20, 1200, 0, ' studs')
+    addColor(addToggle(cbRange, 'ShowFov', 'Show FOV ring'), 'fov', 'FOV ring / status colour')
+ 
+    local cbStatus = Tabs.Combat:AddLeftGroupbox('Status')
+    aimStatusLabel = cbStatus:AddLabel('AimStatus', { Text = 'aimbot off', DoesWrap = true })
+ 
+    local cbTargets = Tabs.Combat:AddRightGroupbox('Targets')
+    addToggle(cbTargets, 'AimPlayers',      'Aim at players / NPCs')
+    addToggle(cbTargets, 'AimCreatures',    'Aim at creatures')
+    addToggle(cbTargets, 'AimWild',         'Include wild')
+    addToggle(cbTargets, 'AimTamed',        'Include tamed')
+    addToggle(cbTargets, 'AimSleepersOnly', 'Sleepers only (creatures)')
+    addSlider(cbTargets, 'AimMinLevel', 'Min creature level', 0, 300, 0, '')
+    addToggle(cbTargets, 'AimSkipOwnTribe', 'Skip own tribe / allies', 'never target your own tribe or its tames')
+    addToggle(cbTargets, 'AimVisibleOnly',  'Visible targets only', 'raycast check; skips targets behind walls')
+ 
+    local cbPick = Tabs.Combat:AddRightGroupbox('Target selection')
+    addDropdown(cbPick, 'AimPriority', 'Priority', AimPriorityNames,
+        'Balanced = crosshair angle weighted with distance (the old behaviour)')
+    addSlider(cbPick, 'AimStickiness', 'Stickiness', 0, 2, 1, ' s', 'keeps the previous target for this long before switching')
+ 
+    local cbPredict = Tabs.Combat:AddRightGroupbox('Prediction')
+    addToggle(cbPredict, 'AimPrediction', 'Lead moving targets')
+    addSlider(cbPredict, 'AimLeadMs', 'Lead time', 0, 200, 0, ' ms', 'uncalibrated: tune against your weapon projectile speed')
+end
+ 
+--------------------------------------------------------------------
+-- MOVEMENT
+--------------------------------------------------------------------
+do
+    local mvFly = Tabs.Movement:AddLeftGroupbox('Fly')
+    addToggleKey(addToggle(mvFly, 'Fly', 'Fly'), 'FlyKey', HotkeyDefaults.FlyKey[1], 'Fly')
+    addSlider(mvFly, 'FlySpeed', 'Fly speed', 10, 400, 0, '')
+    addSlider(mvFly, 'FlyBoost', 'Shift boost', 1, 8, 1, 'x', 'speed multiplier while holding shift')
+    mvFly:AddLabel('wasd relative to camera · space up · left ctrl down · shift boost', true)
+ 
+    local mvNoclip = Tabs.Movement:AddLeftGroupbox('Noclip')
+    addToggleKey(addToggle(mvNoclip, 'Noclip', 'Noclip'), 'NoclipKey', HotkeyDefaults.NoclipKey[1], 'Noclip')
+    addSlider(mvNoclip, 'NoclipSpeed', 'Walk speed while noclipping', 16, 400, 0, '')
+    mvNoclip:AddLabel('turns off your character collision; walk speed is restored when noclip is turned off', true)
+ 
+    local mvPhase = Tabs.Movement:AddRightGroupbox('Phase')
+    addToggleKey(addToggle(mvPhase, 'Phase', 'Phase through structures'), 'PhaseKey', HotkeyDefaults.PhaseKey[1], 'Phase')
+    addSlider(mvPhase, 'PhaseRadius', 'Phase radius', 6, 40, 0, ' studs')
+    mvPhase:AddLabel('drops collision on nearby parts and restores it once you leave the radius', true)
+ 
+    local mvFreecam = Tabs.Movement:AddRightGroupbox('Freecam')
+    addToggleKey(addToggle(mvFreecam, 'Freecam', 'Freecam',
+        'detaches the camera from your character. your character stays where it is'), 'FreecamKey', HotkeyDefaults.FreecamKey[1], 'Freecam')
+    addSlider(mvFreecam, 'FreecamSpeed', 'Freecam speed', 5, 500, 0, ' studs/s')
+    addSlider(mvFreecam, 'FreecamBoost', 'Shift boost', 1, 10, 1, 'x', 'speed multiplier while holding shift')
+    mvFreecam:AddLabel('wasd move · space / e up · ctrl / q down · shift boost · hold right mouse to look. movement keys do not move your character while it is on. aimbot is paused.', true)
+ 
+    local mvStatus = Tabs.Movement:AddRightGroupbox('Status')
+    moveStatusLabel = mvStatus:AddLabel('MoveStatus', { Text = 'all movement off', DoesWrap = true })
+    mvStatus:AddButton({
+        Text = 'Turn all movement off',
+        Func = function()
+            Toggles.Fly:SetValue(false)
+            Toggles.Noclip:SetValue(false)
+            Toggles.Phase:SetValue(false)
+            Toggles.Freecam:SetValue(false)
+        end,
+        Tooltip = 'switches fly, noclip and phase off and restores collision',
+    })
+end
+ 
+--------------------------------------------------------------------
+-- GRAPHICS (ARK-ini style toggles)
+--------------------------------------------------------------------
+local gxPvp = Tabs.Graphics:AddLeftGroupbox('PvP visibility')
+local gxFps = Tabs.Graphics:AddRightGroupbox('FPS boost')
+local GfxKeys = {
+    'GfxHideGrass', 'GfxHideLeaves', 'GfxHideTrees', 'GfxHideRocks', 'GfxHideWater',
+    'GfxNoFog', 'GfxNoShadows', 'GfxFullBright',
+}
+addToggle(gxPvp, 'GfxHideGrass',  'Hide grass / foliage',  nil, queueGfx)
+addToggle(gxPvp, 'GfxHideLeaves', 'Hide leaves / canopy',  nil, queueGfx)
+addToggle(gxPvp, 'GfxHideTrees',  'Hide trees / trunks',   nil, queueGfx)
+addToggle(gxPvp, 'GfxHideRocks',  'Hide rocks / boulders', nil, queueGfx)
+addToggle(gxPvp, 'GfxHideWater',  'Hide water',            nil, queueGfx)
+addToggle(gxFps, 'GfxNoFog',      'No fog',        nil, queueGfx)
+addToggle(gxFps, 'GfxNoShadows',  'No shadows',    nil, queueGfx)
+addToggle(gxFps, 'GfxFullBright', 'Full bright',   nil, queueGfx)
+gxFps:AddDivider()
+gxFps:AddButton({
+    Text = 'Restore everything (pve mode)',
+    Func = function()
+        for _, key in ipairs(GfxKeys) do Toggles[key]:SetValue(false) end
+        protect('gfx-restore', function() gfxRestoreAll() end)
+    end,
+    Tooltip = 'flips every graphics toggle off and re-applies',
 })
-
---==================================================================
--- Draggable menu
---==================================================================
--- No pill button in v48: menu opens only via the Menu bind (RightShift).
-
-connect(header.InputBegan, function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1
-    or input.UserInputType == Enum.UserInputType.Touch then
-        dragInput = input; dragStart = input.Position; dragOrigin = menu.Position
+gxFps:AddLabel(
+    'first toggle runs a one-time workspace sweep to classify parts; new parts spawned afterwards obey the toggles via DescendantAdded. toggles persist in your saved config.',
+    true
+)
+ 
+--------------------------------------------------------------------
+-- CONFIG
+--------------------------------------------------------------------
+local cfDiag = Tabs.Config:AddLeftGroupbox('Diagnostics')
+diagLabel = cfDiag:AddLabel('DiagText', { Text = 'collecting data…', DoesWrap = true })
+ 
+local cfKeys = Tabs.Config:AddRightGroupbox('Hotkeys')
+cfKeys:AddLabel('Unload'):AddKeyPicker('UnloadKey', {
+    Default = HotkeyDefaults.UnloadKey[1], Mode = 'Press', NoUI = true, Text = 'Unload',
+    Callback = function() Library:Unload() end,
+})
+cfKeys:AddLabel(
+    'aimbot / fly / noclip / phase keys sit next to their toggles. the cycle-aim-mode key is in Combat. the menu key is in UI Settings. click a key box, press a key or mouse button.',
+    true
+)
+ 
+local function resetHotkeys()
+    for idx, v in pairs(HotkeyDefaults) do
+        if Options[idx] then Options[idx]:SetValue({ v[1], v[2] }) end
     end
-end)
-connect(UIS.InputChanged, function(input)
-    if activeSlider and (input == activeSlider.input
-        or (input.UserInputType == Enum.UserInputType.MouseMovement
-            and activeSlider.input.UserInputType == Enum.UserInputType.MouseButton1))
-    then
-        activeSlider.set(input.Position.X)
+end
+ 
+local function resetAll()
+    for key, def in pairs(Defaults) do
+        local t = Toggles[key]
+        if t then t:SetValue(def) end
+        local o = Options[key]
+        if o and (typeof(def) == 'number' or typeof(def) == 'string') then o:SetValue(def) end
     end
-    if dragInput and (input == dragInput
-        or (input.UserInputType == Enum.UserInputType.MouseMovement
-            and dragInput.UserInputType == Enum.UserInputType.MouseButton1))
-    then
-        local delta = input.Position - dragStart
-        menu.Position = UDim2.new(
-            dragOrigin.X.Scale, dragOrigin.X.Offset + delta.X,
-            dragOrigin.Y.Scale, dragOrigin.Y.Offset + delta.Y
-        )
+    for key, col in pairs(DefaultColors) do
+        local o = Options['Col_' .. key]
+        if o then o:SetValueRGB(col) end
     end
+    protect('gfx-reset', function() gfxRestoreAll() end)
+end
+ 
+local cfReset = Tabs.Config:AddRightGroupbox('Reset')
+cfReset:AddButton({
+    Text = 'Reset hotkeys to defaults',
+    Func = resetHotkeys,
+})
+cfReset:AddButton({
+    Text = 'Reset all settings to defaults',
+    Func = resetAll,
+    DoubleClick = true,
+    Tooltip = 'double click. resets toggles, sliders, dropdowns, colours; hotkeys are separate. does not touch saved config files.',
+})
+ 
+--------------------------------------------------------------------
+-- UI SETTINGS (menu, themes, config files)
+--------------------------------------------------------------------
+local MenuGroup = Tabs['UI Settings']:AddLeftGroupbox('Menu')
+ 
+MenuGroup:AddToggle('KeybindMenuOpen', {
+    Default = Library.KeybindFrame.Visible,
+    Text = 'Open Keybind Menu',
+    Callback = function(value)
+        Library.KeybindFrame.Visible = value
+    end,
+})
+MenuGroup:AddToggle('ShowCustomCursor', {
+    Text = 'Custom Cursor',
+    Default = true,
+    Callback = function(Value)
+        Library.ShowCustomCursor = Value
+    end,
+})
+MenuGroup:AddDropdown('NotificationSide', {
+    Values = { 'Left', 'Right' },
+    Default = 'Right',
+ 
+    Text = 'Notification Side',
+ 
+    Callback = function(Value)
+        Library:SetNotifySide(Value)
+    end,
+})
+MenuGroup:AddDropdown('DPIDropdown', {
+    Values = { '50%', '75%', '100%', '125%', '150%', '175%', '200%' },
+    Default = '100%',
+ 
+    Text = 'DPI Scale',
+ 
+    Callback = function(Value)
+        Value = Value:gsub('%%', '')
+        local DPI = tonumber(Value)
+ 
+        Library:SetDPIScale(DPI)
+    end,
+})
+MenuGroup:AddDivider()
+MenuGroup:AddLabel('Menu bind')
+    :AddKeyPicker('MenuKeybind', { Default = 'RightShift', NoUI = true, Text = 'Menu keybind' })
+ 
+MenuGroup:AddButton('Unload', function()
+    Library:Unload()
 end)
-connect(UIS.InputEnded, function(input)
-    if activeSlider and input == activeSlider.input then activeSlider = nil end
-    if dragInput == input then dragInput = nil end
-end)
-
+ 
+Library.ToggleKeybind = Options.MenuKeybind
+ 
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+ 
+-- configs hold MNGO settings only: no theme keys, and the menu key stays global
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({ 'MenuKeybind' })
+ 
+ThemeManager:SetFolder('MNGO')
+SaveManager:SetFolder('MNGO/PRIMAL-Evolved')
+ 
+SaveManager:BuildConfigSection(Tabs['UI Settings'])
+ThemeManager:ApplyToTab(Tabs['UI Settings'])
+ 
 --==================================================================
 --  TRACKING, SCANNING, REGISTRATION
 --==================================================================
 local function register(o, kind, name, category)
     if not running or tracked[o] or not o:IsDescendantOf(workspace) or o == player.Character then return end
     local color = colorFor(kind, category)
-
+ 
     local label = text(overlay, {
         Size = UDim2.fromOffset(260, 60),
         AnchorPoint = Vector2.new(0.5, 1),
@@ -1509,7 +1300,7 @@ local function register(o, kind, name, category)
         TextStrokeColor3 = Color3.new(0, 0, 0),
         ZIndex = 4, Font = Font, TextSize = C.TextSize,
     })
-
+ 
     local box = frame(overlay, { BackgroundTransparency = 1, Visible = false, ZIndex = 2 })
     local fillBox = frame(box, {
         Size = UDim2.fromScale(1, 1),
@@ -1526,7 +1317,7 @@ local function register(o, kind, name, category)
         })
         table.insert(corners, { line = line, horizontal = axis == 1 })
     end end end
-
+ 
     local bar = frame(overlay, {
         BackgroundColor3 = Color3.fromRGB(30, 30, 30),
         Visible = false, ZIndex = 3,
@@ -1537,27 +1328,29 @@ local function register(o, kind, name, category)
         Size = UDim2.fromScale(1, 1),
         BackgroundColor3 = Colors.barGood,
     })
-
+ 
     tracked[o] = {
         kind=kind, name=name, label=label, box=box, corners=corners,
         fillBox=fillBox, bar=bar, fill=fill, last=0, color=color, category=category,
+        frame=-1, sl=false, sb=false, sbar=false,
     }
     read(o, tracked[o])
 end
-
+ 
 local function remove(o)
     local d = tracked[o]; if not d then return end
     d.label:Destroy(); d.box:Destroy(); d.bar:Destroy()
+    if typeof(d.containerId) == 'number' and idIndex[d.containerId] == o then idIndex[d.containerId] = nil end
     tracked[o] = nil
 end
-
+ 
 local KindMap = {
     storage='Storage', trough='Troughs', forge='Forges', smithy='Smithies',
     mortar='Mortars', vault='Vaults', station='Stations', ammo='AmmoBoxes',
     fuel='Fuel', turret='AutoTurrets', autoturret='AutoTurrets',
     heavyautoturret='HeavyTurrets', ballista='Ballistas',
 }
-
+ 
 local ContainerFragments = {
     { 'storagebox','Storage' }, { 'feedingtrough','Troughs' }, { 'ammobox','AmmoBoxes' },
     { 'craftingstation','Stations' }, { 'craftingbench','Stations' }, { 'workbench','Stations' },
@@ -1566,13 +1359,13 @@ local ContainerFragments = {
     { 'preservingbin','Storage' }, { 'vault','Vaults' }, { 'kiln','Forges' },
     { 'furnace','Forges' }, { 'anvil','Smithies' },
 }
-
+ 
 local TurretFragments = {
     { 'heavyautoturret','HeavyTurrets' }, { 'autoturret','AutoTurrets' },
     { 'ballista','Ballistas' }, { 'minigun','Other' }, { 'rocketturret','Other' },
     { 'cannonturret','Other' }, { 'plantspeciesx','Other' },
 }
-
+ 
 local function classifyContainer(o)
     local kind   = o:GetAttribute('ContainerKind')
     local struct = o:GetAttribute('StructId')
@@ -1596,12 +1389,22 @@ local function classifyContainer(o)
         if string.find(name, f[1], 1, true) then return f[2] end
     end
 end
-
+ 
 local function inspect(o)
     if not running or tracked[o] or o == player.Character then return end
     if not o:IsDescendantOf(workspace) then return end
     local species = o:GetAttribute('Species')
     if typeof(species) == 'string' then
+        -- the creature's Rig child model carries Species too; it is not a second creature
+        local anc = o.Parent
+        while anc and anc ~= workspace do
+            if typeof(anc:GetAttribute('Species')) == 'string' then return end
+            anc = anc.Parent
+        end
+        -- a Rig registered before its parent (live insert order): drop it
+        for t in pairs(tracked) do
+            if t ~= o and t:IsDescendantOf(o) then remove(t) end
+        end
         local reg = regFor(species)
         local lvl = o:GetAttribute('Level')
         local nm = (reg and reg.name or species)..(typeof(lvl) == 'number' and (' Lv'..lvl) or '')
@@ -1633,7 +1436,7 @@ local function inspect(o)
         if string.find(name, f[1], 1, true) then register(o, 'container', o.Name, f[2]); return end
     end
 end
-
+ 
 --==================================================================
 --  MOVEMENT
 --==================================================================
@@ -1641,11 +1444,11 @@ local keys = {}
 local flyConn, noclipConn, phaseConn
 local noclipSaved, phased = {}, {}
 local savedWalk = nil
-
+ 
 local function isTyping()
     return UIS:GetFocusedTextBox() ~= nil
 end
-
+ 
 local function setFly(on)
     local char = player.Character
     local hum  = char and char:FindFirstChildOfClass('Humanoid')
@@ -1672,12 +1475,12 @@ local function setFly(on)
         if UIS:IsKeyDown(Enum.KeyCode.Space)      then dir += Vector3.yAxis end
         if UIS:IsKeyDown(Enum.KeyCode.LeftControl)then dir -= Vector3.yAxis end
         if dir.Magnitude > 0 then dir = dir.Unit end
-        local boost = (UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.RightShift)) and 3 or 1
+        local boost = (UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.RightShift)) and C.FlyBoost or 1
         r.AssemblyLinearVelocity = dir * C.FlySpeed * boost
         r.CFrame = r.CFrame + dir * C.FlySpeed * boost * dt
     end)
 end
-
+ 
 local function setNoclip(on)
     if noclipConn then noclipConn:Disconnect(); noclipConn = nil end
     local char = player.Character
@@ -1707,7 +1510,7 @@ local function setNoclip(on)
         end
     end)
 end
-
+ 
 local function setPhase(on)
     if phaseConn then phaseConn:Disconnect(); phaseConn = nil end
     if not on then
@@ -1751,7 +1554,82 @@ local function setPhase(on)
         D.phased = n
     end)
 end
-
+ 
+--------------------------------------------------------------------
+-- FREECAM
+-- Scriptable camera driven from a render-step bind (Camera + 3: after the game's
+-- BW_Camera at Camera + 1, before the ESP bind at Camera + 4).  The movement keys are sunk
+-- through ContextActionService so the character does not walk while flying the
+-- camera.  Right mouse held = look.  Everything is restored on disable / unload.
+--------------------------------------------------------------------
+local CAS = game:GetService('ContextActionService')
+local FC_BIND, FC_SINK = 'MNGOFreecam', 'MNGOFreecamSink'
+local fcSaved
+local fcYaw, fcPitch, fcPos = 0, 0, Vector3.zero
+ 
+local function setFreecam(on)
+    pcall(function() RunService:UnbindFromRenderStep(FC_BIND) end)
+    pcall(function() CAS:UnbindAction(FC_SINK) end)
+    if not on then
+        local sv = fcSaved
+        fcSaved = nil
+        if sv then
+            pcall(function()
+                UIS.MouseBehavior = sv.mouse
+                local cam = workspace.CurrentCamera
+                if cam then
+                    cam.CameraType = sv.type
+                    if sv.subject and sv.subject.Parent then cam.CameraSubject = sv.subject end
+                    cam.CFrame = sv.cf
+                    cam.FieldOfView = sv.fov
+                end
+            end)
+        end
+        return
+    end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    fcSaved = { type = cam.CameraType, subject = cam.CameraSubject, cf = cam.CFrame, fov = cam.FieldOfView, mouse = UIS.MouseBehavior }
+    local look = cam.CFrame.LookVector
+    fcYaw   = math.atan2(-look.X, -look.Z)
+    fcPitch = math.asin(math.clamp(look.Y, -1, 1))
+    fcPos   = cam.CFrame.Position
+    cam.CameraType = Enum.CameraType.Scriptable
+    CAS:BindActionAtPriority(FC_SINK, function() return Enum.ContextActionResult.Sink end, false, 3000,
+        Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D, Enum.KeyCode.Space,
+        Enum.KeyCode.LeftControl, Enum.KeyCode.Q, Enum.KeyCode.E, Enum.KeyCode.LeftShift)
+    RunService:BindToRenderStep(FC_BIND, Enum.RenderPriority.Camera.Value + 3, function(dt)
+        if not running then return end
+        local c = workspace.CurrentCamera
+        if not c then return end
+        if c.CameraType ~= Enum.CameraType.Scriptable then c.CameraType = Enum.CameraType.Scriptable end
+        local typing = isTyping()
+        local looking = not typing and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+        if fcSaved and fcSaved.mouse == Enum.MouseBehavior.Default then
+            UIS.MouseBehavior = looking and Enum.MouseBehavior.LockCurrentPosition or Enum.MouseBehavior.Default
+        end
+        if looking then
+            local delta = UIS:GetMouseDelta()
+            fcYaw   = fcYaw - delta.X * 0.0035
+            fcPitch = math.clamp(fcPitch - delta.Y * 0.0035, -1.5, 1.5)
+        end
+        local rot = CFrame.fromEulerAnglesYXZ(fcPitch, fcYaw, 0)
+        local dir = Vector3.zero
+        if not typing then
+            if UIS:IsKeyDown(Enum.KeyCode.W) then dir += rot.LookVector end
+            if UIS:IsKeyDown(Enum.KeyCode.S) then dir -= rot.LookVector end
+            if UIS:IsKeyDown(Enum.KeyCode.D) then dir += rot.RightVector end
+            if UIS:IsKeyDown(Enum.KeyCode.A) then dir -= rot.RightVector end
+            if UIS:IsKeyDown(Enum.KeyCode.Space) or UIS:IsKeyDown(Enum.KeyCode.E) then dir += Vector3.yAxis end
+            if UIS:IsKeyDown(Enum.KeyCode.LeftControl) or UIS:IsKeyDown(Enum.KeyCode.Q) then dir -= Vector3.yAxis end
+        end
+        if dir.Magnitude > 0 then dir = dir.Unit end
+        local boost = UIS:IsKeyDown(Enum.KeyCode.LeftShift) and C.FreecamBoost or 1
+        fcPos += dir * C.FreecamSpeed * boost * math.min(dt, 0.1)
+        c.CFrame = CFrame.new(fcPos) * rot
+    end)
+end
+ 
 connect(player.CharacterAdded, function()
     task.wait(1)
     if not running then return end
@@ -1760,12 +1638,12 @@ connect(player.CharacterAdded, function()
     if C.Fly    then flyActive    = false end
     if C.Phase  then phaseActive  = false end
 end)
-
+ 
 --==================================================================
 --  GRAPHICS INI  (ARK-style tweaks — foliage, fog, shadows, water)
 --==================================================================
 local Lighting = game:GetService('Lighting')
-
+ 
 -- Classification patterns, each a lowercase substring match against part name.
 local GfxPatterns = {
     grass  = { 'grass','foliage','fern','weed','bush','shrub','plant','flower' },
@@ -1774,7 +1652,7 @@ local GfxPatterns = {
     rocks  = { 'rock','stone','boulder','pebble','ore','deposit' },
     water  = { 'water' },
 }
-
+ 
 -- Saved original state so each toggle is reversible.
 --   parts[inst] = { trans = number, cast = bool }
 --   lighting   = { fogEnd, fogStart, shadows, ambient, outdoorAmbient, brightness }
@@ -1786,7 +1664,7 @@ local Gfx = {
     sweepDone = false,
     hookedAdded = false,
 }
-
+ 
 local function classifyGfx(inst)
     if not inst:IsA('BasePart') then return nil end
     local nm = string.lower(inst.Name)
@@ -1801,7 +1679,7 @@ local function classifyGfx(inst)
     end
     return nil
 end
-
+ 
 local function gfxShouldHide(cat)
     if cat == 'grass'  then return C.GfxHideGrass  end
     if cat == 'leaves' then return C.GfxHideLeaves end
@@ -1810,7 +1688,7 @@ local function gfxShouldHide(cat)
     if cat == 'water'  then return C.GfxHideWater  end
     return false
 end
-
+ 
 local function applyGfxToPart(inst, cat)
     local hide = gfxShouldHide(cat)
     local saved = Gfx.parts[inst]
@@ -1833,7 +1711,7 @@ local function applyGfxToPart(inst, cat)
         Gfx.parts[inst] = nil
     end
 end
-
+ 
 local function gfxSweep()
     if Gfx.sweepDone then return end
     Gfx.sweepDone = true
@@ -1857,13 +1735,67 @@ local function gfxSweep()
         end
     end)
 end
-
+ 
 local function gfxReapplyAll()
     for inst, cat in pairs(Gfx.classified) do
         if inst.Parent then applyGfxToPart(inst, cat) end
     end
 end
-
+ 
+-- The game's LightingController (and cave scripts such as GolemCavernLava) keep
+-- rewriting Ambient / OutdoorAmbient / Brightness every frame, so a one-shot
+-- assignment was overwritten immediately.  While Full bright is on the values are
+-- re-applied at the very end of the render step, after every other writer.
+local FB_BIND = 'MNGOFullBright'
+local fbSaved, fbBound = nil, false
+ 
+local function fullBrightStep()
+    local white = Color3.new(1, 1, 1)
+    if Lighting.Ambient ~= white then Lighting.Ambient = white end
+    if Lighting.OutdoorAmbient ~= white then Lighting.OutdoorAmbient = white end
+    if Lighting.Brightness ~= 3 then Lighting.Brightness = 3 end
+    local atm = Lighting:FindFirstChildOfClass('Atmosphere')
+    if atm then
+        if atm.Density ~= 0 then atm.Density = 0 end
+        if atm.Haze ~= 0 then atm.Haze = 0 end
+    end
+end
+ 
+local function setFullBright(on)
+    if on then
+        if not fbSaved then
+            local atm = Lighting:FindFirstChildOfClass('Atmosphere')
+            fbSaved = {
+                ambient = Lighting.Ambient, outdoor = Lighting.OutdoorAmbient,
+                brightness = Lighting.Brightness,
+                atm = atm, density = atm and atm.Density, haze = atm and atm.Haze,
+            }
+        end
+        if not fbBound then
+            fbBound = true
+            pcall(function() RunService:UnbindFromRenderStep(FB_BIND) end)
+            RunService:BindToRenderStep(FB_BIND, Enum.RenderPriority.Last.Value, function()
+                if not running then return end
+                local ok, err = pcall(fullBrightStep)
+                if not ok then log('ERROR', 'fullbright: ' .. tostring(err)) end
+            end)
+        end
+    else
+        if fbBound then
+            fbBound = false
+            pcall(function() RunService:UnbindFromRenderStep(FB_BIND) end)
+        end
+        if fbSaved then
+            local sv = fbSaved
+            fbSaved = nil
+            pcall(function()
+                Lighting.Ambient, Lighting.OutdoorAmbient, Lighting.Brightness = sv.ambient, sv.outdoor, sv.brightness
+                if sv.atm and sv.atm.Parent then sv.atm.Density, sv.atm.Haze = sv.density, sv.haze end
+            end)
+        end
+    end
+end
+ 
 local function gfxApplyLighting()
     local saved = Gfx.lighting
     local function cache(k, getter)
@@ -1890,22 +1822,8 @@ local function gfxApplyLighting()
         pcall(function() Lighting.GlobalShadows = saved.shadows end)
         saved.shadows = nil
     end
-    -- Full bright
-    if C.GfxFullBright then
-        cache('ambient',        function() return Lighting.Ambient end)
-        cache('outdoorAmbient', function() return Lighting.OutdoorAmbient end)
-        cache('brightness',     function() return Lighting.Brightness end)
-        Lighting.Ambient        = Color3.fromRGB(255, 255, 255)
-        Lighting.OutdoorAmbient = Color3.fromRGB(255, 255, 255)
-        Lighting.Brightness     = 2
-    elseif saved.ambient ~= nil then
-        pcall(function()
-            Lighting.Ambient        = saved.ambient
-            Lighting.OutdoorAmbient = saved.outdoorAmbient
-            Lighting.Brightness     = saved.brightness
-        end)
-        saved.ambient, saved.outdoorAmbient, saved.brightness = nil, nil, nil
-    end
+    -- Full bright (enforced every frame, see setFullBright)
+    setFullBright(C.GfxFullBright)
     -- Terrain water
     local terrain = workspace:FindFirstChildOfClass('Terrain')
     if terrain then
@@ -1932,7 +1850,7 @@ local function gfxApplyLighting()
         end
     end
 end
-
+ 
 gfxRefresh = function()
     gfxSweep()           -- first toggle triggers the classification pass
     gfxReapplyAll()
@@ -1949,7 +1867,7 @@ gfxRefresh = function()
         end)
     end
 end
-
+ 
 gfxRestoreAll = function()
     -- flip every toggle off and reapply to restore
     C.GfxHideGrass  = false; C.GfxHideLeaves = false
@@ -1959,65 +1877,210 @@ gfxRestoreAll = function()
     gfxReapplyAll()
     gfxApplyLighting()
 end
-
+ 
 --==================================================================
 --  AIM
+--  Target part, priority, FOV cone, smoothing, activation and own-tribe /
+--  line-of-sight filters all live in C.Aim*. bestTarget() is the single
+--  selector used by the render loop, the Lock bind, click aim and the hook.
 --==================================================================
-local function aimPoint(o)
-    local d = tracked[o]
-    local vis = (d and d.visual) or o
-    if not vis then return end
+-- Creature head point as a fraction of the Hitbox size, in Hitbox local space.
+-- [unverified | live-probed 2026-12-17] creatures have no Humanoid; their
+-- PrimaryPart is a transparent CanQuery box named 'Hitbox' (the Region*/Fixed
+-- rig parts are species-specific and offset from it, so they are not used).
+-- Front is ASSUMED to be -Z (LookVector); confirm on a moving creature.
+local CreatureHeadFrac  = Vector3.new(0, 0.30, -0.35)
+local CreatureChestFrac = Vector3.new(0, 0.12, -0.10)
+local CreatureRootFrac  = Vector3.new(0, -0.25, 0)
+ 
+local function hitboxOf(vis)
     if vis:IsA('BasePart') then return vis end
-    return vis:FindFirstChild('Head')
-        or vis:FindFirstChild('HumanoidRootPart')
-        or vis:FindFirstChild('UpperTorso')
+    if vis:IsA('Model') then
+        return vis.PrimaryPart or vis:FindFirstChild('Hitbox') or vis:FindFirstChildWhichIsA('BasePart', true)
+    end
+end
+ 
+local function firstPart(vis, names)
+    for _, n in ipairs(names) do
+        local p = vis:FindFirstChild(n)
+        if p and p:IsA('BasePart') then return p end
+    end
+end
+ 
+local function crosshairDot(camera, point)
+    local delta = point - camera.CFrame.Position
+    local m = delta.Magnitude
+    if m < 0.5 then return -1 end
+    return camera.CFrame.LookVector:Dot(delta / m)
+end
+ 
+-- returns the aim point and the part used to measure the target's motion
+local function aimSample(o, d, camera)
+    local vis = (d and d.visual) or o
+    if not vis or not vis.Parent then return end
+    local choice = C.AimPart
+    if d.kind == 'creature' then
+        local hb = hitboxOf(vis)
+        if not hb then return end
+        local cf, sz = hb.CFrame, hb.Size
+        local function at(f)
+            return cf:PointToWorldSpace(Vector3.new(sz.X * f.X, sz.Y * f.Y, sz.Z * f.Z))
+        end
+        if choice == 'Head'  then return at(CreatureHeadFrac),  hb end
+        if choice == 'Chest' then return at(CreatureChestFrac), hb end
+        if choice == 'Root'  then return at(CreatureRootFrac),  hb end
+        if choice == 'Closest to crosshair' then
+            local best, bestDot
+            for _, f in ipairs({ CreatureHeadFrac, CreatureChestFrac, CreatureRootFrac }) do
+                local p = at(f)
+                local dot = crosshairDot(camera, p)
+                if not bestDot or dot > bestDot then best, bestDot = p, dot end
+            end
+            return best, hb
+        end
+        return cf.Position, hb
+    end
+    if vis:IsA('BasePart') then return vis.Position, vis end
+    local part
+    if choice == 'Head' then
+        part = firstPart(vis, { 'Head' })
+    elseif choice == 'Chest' then
+        part = firstPart(vis, { 'UpperTorso', 'Torso' })
+    elseif choice == 'Root' then
+        part = firstPart(vis, { 'HumanoidRootPart', 'LowerTorso' })
+    elseif choice == 'Body center' then
+        local root = firstPart(vis, { 'HumanoidRootPart', 'UpperTorso', 'Torso' })
+        if vis:IsA('Model') then
+            local ok, cf = pcall(function() return (vis:GetBoundingBox()) end)
+            if ok and cf then return cf.Position, root or hitboxOf(vis) end
+        end
+        part = root
+    elseif choice == 'Closest to crosshair' then
+        local bestDot, n = -2, 0
+        for _, p in ipairs(vis:GetDescendants()) do
+            if p:IsA('BasePart') and p.Transparency < 1 then
+                n += 1
+                if n > 40 then break end
+                local dot = crosshairDot(camera, p.Position)
+                if dot > bestDot then bestDot, part = dot, p end
+            end
+        end
+    end
+    -- fall back down the body if the chosen part is missing (streamed out, odd rig)
+    part = part or firstPart(vis, { 'Head', 'UpperTorso', 'Torso', 'HumanoidRootPart' })
         or vis:FindFirstChildWhichIsA('BasePart', true)
+    if not part then return end
+    return part.Position, part
 end
-
-local function predictedPoint(part)
-    if not C.AimPrediction then return part.Position end
-    local v = part.AssemblyLinearVelocity
-    if not v or v.Magnitude < 1 then return part.Position end
-    -- lead by ~75 ms, clamped so we don't over-predict teleporting targets
-    local lead = math.clamp(v.Magnitude * 0.05, 0, 25)
-    return part.Position + v.Unit * lead
+ 
+-- measured velocity for targets that are moved by CFrame (AssemblyLinearVelocity stays 0)
+local function targetVelocity(d, part)
+    local now = os.clock()
+    local pos = part.Position
+    if not d.pPos then
+        d.pPos, d.pT, d.vel = pos, now, Vector3.zero
+    else
+        local dt = now - d.pT
+        if dt >= 0.05 then
+            d.vel = dt < 0.6 and (pos - d.pPos) / dt or Vector3.zero
+            d.pPos, d.pT = pos, now
+        end
+    end
+    local pv = part.AssemblyLinearVelocity
+    if pv.Magnitude > d.vel.Magnitude then return pv end
+    return d.vel
 end
-
-local function bestTarget()
-    local camera = workspace.CurrentCamera
-    if not camera then return end
-    local origin = camera.CFrame.Position
-    local look   = camera.CFrame.LookVector
+ 
+local function predictedPoint(d, point, motionPart)
+    if not C.AimPrediction or not motionPart then return point end
+    local v = targetVelocity(d, motionPart)
+    if v.Magnitude < 1 then return point end
+    local lead = v * (C.AimLeadMs / 1000)
+    if lead.Magnitude > 40 then lead = lead.Unit * 40 end   -- don't over-lead teleporting targets
+    return point + lead
+end
+ 
+local function isFriendly(o, d)
+    if d.kind == 'creature' then return d.class == 'own' end
+    local p = d.player
+    if p then
+        local tid = p:GetAttribute('BW_TribeId')
+        if typeof(tid) == 'number' and localIdentity.tribeId ~= nil and tid == localIdentity.tribeId then
+            return true
+        end
+    end
+    return isOwnOrTribal(o, d) or isAlly(o, d)
+end
+ 
+local function targetAllowed(o, d)
+    if d.kind == 'creature' then
+        if not C.AimCreatures then return false end
+        if d.class == 'wild' then
+            if not C.AimWild then return false end
+        elseif not C.AimTamed then
+            return false
+        end
+        if typeof(d.level) == 'number' and d.level < C.AimMinLevel then return false end
+        if C.AimSleepersOnly and not isSleeper(o) then return false end
+    elseif d.kind == 'player' or d.kind == 'npc' then
+        if not C.AimPlayers then return false end
+        local h = o:FindFirstChildOfClass('Humanoid')
+        if h and h.Health <= 0 then return false end
+    else
+        return false
+    end
+    if C.AimSkipOwnTribe and isFriendly(o, d) then return false end
+    return true
+end
+ 
+local function visibleTarget(camera, o, visual, pos)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local exclude = { o }
+    if visual and visual ~= o then table.insert(exclude, visual) end
+    if player.Character then table.insert(exclude, player.Character) end
+    params.FilterDescendantsInstances = exclude
+    return workspace:Raycast(camera.CFrame.Position, pos - camera.CFrame.Position, params) == nil
+end
+ 
+-- Target choice (the expensive part: every tracked entry is sampled, scored and
+-- optionally ray-checked) runs at 20 Hz.  The aim point of the chosen target is
+-- re-sampled on every call, so Lock / Silent still follow it smoothly.
+local SELECT_INTERVAL = 0.05
+local aimCache = { selAt = -1, pointAt = -1, target = nil, point = nil }
+ 
+local function scanTargets(camera, now)
+    local origin   = camera.CFrame.Position
+    local look     = camera.CFrame.LookVector
+    local fovLimit = math.cos(math.rad(math.clamp(C.AimFov, 1, 89)))
     local best, bestScore, bestPoint
     for o, d in pairs(tracked) do
-        local allowed = false
-        if d.kind == 'creature' then
-            if C.AimCreatures then
-                if d.class == 'wild'  and C.AimWild  then allowed = true end
-                if d.class == 'tamed' and C.AimTamed then allowed = true end
-                if allowed and typeof(d.level) == 'number' and d.level < C.AimMinLevel then
-                    allowed = false
-                end
-                if allowed and C.AimSleepersOnly and not isSleeper(o) then allowed = false end
-            end
-        elseif (d.kind == 'player' or d.kind == 'npc') and C.AimPlayers then
-            allowed = true
-        end
-        if allowed then
-            local part = aimPoint(o)
-            if part then
-                local point = predictedPoint(part)
+        if o ~= demoTarget and targetAllowed(o, d) then
+            local point, motion = aimSample(o, d, camera)
+            if point then
+                point = predictedPoint(d, point, motion)
                 local delta = point - origin
                 local dist  = delta.Magnitude
-                if dist <= C.AimRadius and dist > 1 then
-                    local dot = look:Dot(delta.Unit)
-                    if dot >= 0.2 then
-                        local score = (1 - dot) * 2000 + dist * 0.4
-                        -- stickiness: prefer the last target for a short window
-                        if o == lastAimTarget and os.clock() - lastAimTick < C.AimStickiness then
+                if dist <= C.AimMaxDistance and dist > 1 then
+                    local dot = look:Dot(delta / dist)
+                    if dot >= fovLimit then
+                        local score
+                        if C.AimPriority == 'Closest to crosshair' then
+                            score = (1 - dot) * 1000
+                        elseif C.AimPriority == 'Closest distance' then
+                            score = dist
+                        elseif C.AimPriority == 'Lowest health' then
+                            local ratio = (typeof(d.hp) == 'number' and typeof(d.maxhp) == 'number' and d.maxhp > 0)
+                                and math.clamp(d.hp / d.maxhp, 0, 1) or 1
+                            score = ratio * 1000 + (1 - dot) * 100
+                        else -- Balanced: the V48 formula
+                            score = (1 - dot) * 2000 + dist * 0.4
+                        end
+                        if o == lastAimTarget and now - lastAimTick < C.AimStickiness then
                             score = score * 0.5
                         end
-                        if not bestScore or score < bestScore then
+                        if (not bestScore or score < bestScore)
+                           and (not C.AimVisibleOnly or visibleTarget(camera, o, d.visual, point)) then
                             best, bestScore, bestPoint = o, score, point
                         end
                     end
@@ -2025,10 +2088,30 @@ local function bestTarget()
             end
         end
     end
-    if best then lastAimTarget, lastAimTick = best, os.clock() end
+    if best then lastAimTarget, lastAimTick = best, now end
     return best, bestPoint
 end
-
+ 
+local function bestTarget()
+    local now = os.clock()
+    if now - aimCache.pointAt < 0.004 then return aimCache.target, aimCache.point end
+    local camera = workspace.CurrentCamera
+    if not camera then return end
+    local t = aimCache.target
+    local d = t and tracked[t]
+    local point
+    if not d or not t.Parent or now - aimCache.selAt >= SELECT_INTERVAL then
+        aimCache.selAt = now
+        t, point = scanTargets(camera, now)
+    else
+        local sample, motion = aimSample(t, d, camera)
+        if sample then point = predictedPoint(d, sample, motion) end
+        if not point then t = nil end
+    end
+    aimCache.pointAt, aimCache.target, aimCache.point = now, t, point
+    return t, point
+end
+ 
 local restoreToken = 0
 local function snapTo(point)
     local camera = workspace.CurrentCamera
@@ -2048,7 +2131,7 @@ local function snapTo(point)
         if camera and camera.Parent then camera.CFrame = saved end
     end)
 end
-
+ 
 local function silentYaw(point)
     local char = player.Character
     local root = char and char:FindFirstChild('HumanoidRootPart')
@@ -2056,37 +2139,90 @@ local function silentYaw(point)
     root.CFrame = CFrame.lookAt(root.CFrame.Position,
         Vector3.new(point.X, root.CFrame.Position.Y, point.Z))
 end
-
+ 
+-- Lock mode: frame-rate independent exponential smoothing toward the target.
+-- AimSmooth 0 -> alpha 1 (instant); 95 -> very slow glide.
+local function smoothAlpha(dt)
+    local s = math.clamp(C.AimSmooth, 0, 95) / 100
+    if s <= 0 then return 1 end
+    return 1 - s ^ (math.clamp(dt, 0, 0.1) * 60)
+end
+ 
+local function lockActive()
+    local a = C.AimActivation
+    if a == 'Holding fire (LMB)' then return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) end
+    if a == 'Holding aim (RMB)'  then return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) end
+    return true
+end
+ 
+local function lockOnto(point, dt)
+    local camera = workspace.CurrentCamera
+    if not camera then return end
+    local alpha = smoothAlpha(dt)
+    local camCF = camera.CFrame
+    camera.CFrame = camCF:Lerp(CFrame.lookAt(camCF.Position, point), alpha)
+    if C.AimTurnBody then
+        local char = player.Character
+        local root = char and char:FindFirstChild('HumanoidRootPart')
+        if root then
+            local rcf = root.CFrame
+            root.CFrame = rcf:Lerp(
+                CFrame.lookAt(rcf.Position, Vector3.new(point.X, rcf.Position.Y, point.Z)), alpha)
+        end
+    end
+end
+ 
 local function fireAim()
+    if C.Freecam then return end
     local _, p = bestTarget()
     if not p then return end
-    if C.AimLock then snapTo(p)
-    elseif C.AimSilent then silentYaw(p)
-    else snapTo(p) end
+    if C.AimMode == 'Silent' then silentYaw(p)
+    elseif C.AimMode == 'Snap' then snapTo(p) end
 end
-
+ 
+-- the game's own camera is bound at Camera + 1 (BW_Camera); the lock runs after it so it is not overwritten
+local AIM_BIND = 'MNGOAimLock'
+pcall(function() RunService:UnbindFromRenderStep(AIM_BIND) end)
+RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Camera.Value + 2, function(dt)
+    if not running or not C.Aim or C.AimMode ~= 'Lock' or C.Freecam then return end
+    if isTyping() or not lockActive() then return end
+    protect('aim-lock', function()
+        local _, p = bestTarget()
+        if p then lockOnto(p, dt) end
+    end)
+end)
+ 
 --==================================================================
 --  SILENT AIM HOOK (raycast and camera-ray redirect)
---  Gated on: C.Aim && C.AimSilent, MB1 held, raycast starts near camera
+--  Gated on: C.Aim && C.AimMode == 'Silent', MB1 held, raycast starts near camera
 --  and points roughly along camera look. Everything else passes through
 --  so physics queries, UI picking and interaction probes stay intact.
 --==================================================================
-local HookedOld
 local function isShooting()
     return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
 end
-
+ 
+-- bestTarget may raycast (visible-only); keep that from re-entering the hook
+local inHook = false
+local function hookTarget()
+    inHook = true
+    local ok, t, p = pcall(bestTarget)
+    inHook = false
+    if ok then return t, p end
+end
+ 
 local function tryRedirect(self, method, args)
     if not running then return false end
-    if not (C.Aim and C.AimSilent) then return false end
+    if not (C.Aim and C.AimMode == 'Silent') or C.Freecam then return false end
+    if inHook then return false end
     if exCheckCall and exCheckCall() then return false end
     if not isShooting() then return false end
-
+ 
     local camera = workspace.CurrentCamera
     if not camera then return false end
     local camPos  = camera.CFrame.Position
     local camLook = camera.CFrame.LookVector
-
+ 
     if self == workspace and method == 'Raycast' then
         local origin    = args[1]
         local direction = args[2]
@@ -2098,40 +2234,58 @@ local function tryRedirect(self, method, args)
         -- origin near the camera and direction aligned with look
         if (origin - camPos).Magnitude > 12 then return false end
         if camLook:Dot(direction / dirMag) < 0.5 then return false end
-        local _, point = bestTarget()
+        local _, point = hookTarget()
         if not point then return false end
         args[2] = (point - origin).Unit * dirMag
         return true
     end
-
+ 
     if (method == 'ScreenPointToRay' or method == 'ViewportPointToRay')
        and self:IsA('Camera') then
-        local _, point = bestTarget()
+        local _, point = hookTarget()
         if not point then return false end
         -- caller expects a Ray back; we build one straight to the target
         local dir = point - camPos
         if dir.Magnitude < 1 then return false end
         return true, Ray.new(camPos, dir.Unit * 5000)
     end
-
+ 
     return false
 end
-
+ 
+-- One shared __namecall layer for the whole executor session.  Re-running the script
+-- used to stack another layer per run, and every layer packed the arguments of
+-- every namecall in the game.  Now the layer exits immediately unless the call is
+-- one of the three aim methods, and a re-run only swaps the handler.
 local function installHook()
     if not canHook then return end
+    local shared = genv.MNGO_HOOK
+    if type(shared) == 'table' and shared.old then
+        shared.handler = tryRedirect
+        D.hookInstalled = true
+        log('INFO', 'silent-aim hook layer reused')
+        return
+    end
+    local state = { handler = tryRedirect }
     local ok, err = pcall(function()
-        HookedOld = exHookMM(game, '__namecall', function(self, ...)
+        state.old = exHookMM(game, '__namecall', function(self, ...)
             local method = exGetNM()
-            local args = table.pack(...)
-            local okr, redirected, replacement = pcall(tryRedirect, self, method, args)
-            if okr and redirected then
-                if replacement ~= nil then return replacement end
-                return HookedOld(self, table.unpack(args, 1, args.n))
+            if method == 'Raycast' or method == 'ScreenPointToRay' or method == 'ViewportPointToRay' then
+                local handler = state.handler
+                if handler then
+                    local args = table.pack(...)
+                    local okr, redirected, replacement = pcall(handler, self, method, args)
+                    if okr and redirected then
+                        if replacement ~= nil then return replacement end
+                        return state.old(self, table.unpack(args, 1, args.n))
+                    end
+                end
             end
-            return HookedOld(self, ...)
+            return state.old(self, ...)
         end)
     end)
     if ok then
+        genv.MNGO_HOOK = state
         D.hookInstalled = true
         log('INFO', 'silent-aim __namecall hook installed')
     else
@@ -2139,20 +2293,25 @@ local function installHook()
     end
 end
 installHook()
-
+ 
 --==================================================================
 --  LIVE INSERTS, SCANS, POLLS
 --==================================================================
 local pending = {}
 connect(workspace.DescendantAdded, function(o) pending[o] = true end)
-
+ 
 if Net then
     protect('slot-listener-attach', function()
         local ev = Net.serverEvent('ContainerCountSync')
         local c = ev.OnClientEvent:Connect(function(p)
             if type(p) == 'table' and type(p.id) == 'number'
                and type(p.used) == 'number' and type(p.slots) == 'number' then
-                slotCache[p.id] = { used = p.used, slots = p.slots, at = os.clock() }
+                local mem = contMem[p.id] or {}
+                mem.used, mem.slots, mem.countAt = p.used, p.slots, os.clock()
+                contMem[p.id] = mem
+                local so = idIndex[p.id]
+                local sid = so and so:GetAttribute('StructId')
+                if typeof(sid) == 'string' and p.slots > 0 then capByStruct[sid] = p.slots end
                 local st = slotState[p.id]
                 if st then st.ok = true; st.cool = nil; st.fails = 0; st.sentAt = nil end
                 local t
@@ -2166,14 +2325,40 @@ if Net then
         table.insert(connections, c)
     end)
 end
-
+ 
+-- Live inserts arrive through DescendantAdded (pending).  The periodic sweeps only
+-- catch objects whose attributes were set after they were parented: a cheap pass
+-- over the game folders every ScanInterval and a full workspace pass every 20 s
+-- (it used to re-walk the whole workspace continuously).
+local FocusFolders = { 'BadWaveCreatures', 'BadWaveContainers', 'BadWaveStructures', 'BadWaveSleepers' }
+local FULL_SWEEP_EVERY = 20
+local lastFullSweep = -1e9
+ 
 task.spawn(function()
     while running do
         protect('refresh', function()
             refreshSummaries(); refreshOwnerNames(); refreshLocalIdentity()
         end)
         D.containerRoot = containerRoot() ~= nil
-        local list = workspace:GetDescendants()
+        local now = os.clock()
+        local list
+        if now - lastFullSweep >= FULL_SWEEP_EVERY then
+            lastFullSweep = now
+            list = workspace:GetDescendants()
+        else
+            list = {}
+            for _, name in ipairs(FocusFolders) do
+                local f = workspace:FindFirstChild(name)
+                if f then
+                    for _, c in ipairs(f:GetChildren()) do
+                        table.insert(list, c)
+                        if name == 'BadWaveSleepers' then
+                            for _, dsc in ipairs(c:GetChildren()) do table.insert(list, dsc) end
+                        end
+                    end
+                end
+            end
+        end
         local i = 1
         while running and i <= #list do
             local last = math.min(i + 199, #list)
@@ -2185,16 +2370,22 @@ task.spawn(function()
         local n = 0
         for o in pairs(tracked) do if o ~= demoTarget then n += 1 end end
         D.registered = n
-        task.wait(math.max(0.1, C.ScanInterval))
+        task.wait(math.max(0.5, C.ScanInterval))
     end
 end)
-
+ 
 task.spawn(function()
     while running do
-        protect('slot-poll', pollSlots); task.wait(0.1)
+        protect('slot-poll', pollSlots); task.wait(0.15)
     end
 end)
-
+ 
+task.spawn(function()
+    while running do
+        protect('capture', captureOpenContainer); task.wait(0.25)
+    end
+end)
+ 
 task.spawn(function()
     while running do
         local budget = 0
@@ -2207,18 +2398,22 @@ task.spawn(function()
         RunService.Heartbeat:Wait()
     end
 end)
-
+ 
 --==================================================================
 --  RENDER
 --==================================================================
 local function bounds(o)
     if not o or not o:IsDescendantOf(workspace) then return end
     if o:IsA('BasePart') then return o.CFrame, o.Size end
-    if o:IsA('Model') and o:FindFirstChildWhichIsA('BasePart', true) then
-        return o:GetBoundingBox()
+    if o:IsA('Model') then
+        local pp = o.PrimaryPart
+        if pp and pp.Parent then return pp.CFrame, pp.Size end
+        if o:FindFirstChildWhichIsA('BasePart', true) then
+            return o:GetBoundingBox()
+        end
     end
 end
-
+ 
 local function project(camera, cf, size)
     local low  = Vector2.new( math.huge,  math.huge)
     local high = Vector2.new(-math.huge, -math.huge)
@@ -2234,17 +2429,7 @@ local function project(camera, cf, size)
     if high.X < 0 or high.Y < 0 or low.X > v.X or low.Y > v.Y then return end
     return low, high
 end
-
-local function visibleTarget(camera, o, visual, pos)
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    local exclude = { o }
-    if visual and visual ~= o then table.insert(exclude, visual) end
-    if player.Character then table.insert(exclude, player.Character) end
-    params.FilterDescendantsInstances = exclude
-    return workspace:Raycast(camera.CFrame.Position, pos - camera.CFrame.Position, params) == nil
-end
-
+ 
 local function updateDemo(camera)
     if not demoRequested then
         if demoTarget then remove(demoTarget); demoTarget:Destroy(); demoTarget = nil end
@@ -2261,95 +2446,236 @@ local function updateDemo(camera)
     end
     demoTarget.CFrame = camera.CFrame * CFrame.new(-6, -3, -22)
 end
-
-local candidates = {}
+ 
+-- why a tracked entry is hidden by the ESP type toggles (nil = allowed)
+local function espBlockReason(d)
+    local k = d.kind
+    if k == 'player' then
+        if not C.Players then return 'players off' end
+    elseif k == 'npc' then
+        if not C.NPCs then return 'npcs off' end
+    elseif k == 'creature' then
+        if not C.Creatures then return 'creatures off' end
+        if d.class == 'own' then
+            if not C.ShowTamed then return 'own tames off' end
+        elseif d.class == 'enemy' then
+            if not C.ShowEnemyTames then return 'enemy tames off' end
+        elseif not C.ShowWild then
+            return 'wild off'
+        end
+        if typeof(d.level) == 'number' and d.level < C.MinCreatureLevel then return 'under level floor' end
+    elseif k == 'container' then
+        if not C.Containers then return 'containers off' end
+        if C['Show_' .. (d.category or 'Other')] == false then return 'container type off' end
+    elseif k == 'turret' then
+        if not C.Turrets then return 'turrets off' end
+        if C['ShowT_' .. (d.category or 'Other')] == false then return 'turret type off' end
+    end
+end
+ 
+local candidates, candPool = {}, {}
+local frameId = 0
+local function reject(reason) D.rejected[reason] = (D.rejected[reason] or 0) + 1 end
+ 
+-- property writes only when the state actually changes
+local function setShown(d, flag, obj, v)
+    if d[flag] ~= v then d[flag] = v; obj.Visible = v end
+end
+local function hideEntry(d)
+    if d.sl   then d.sl   = false; d.label.Visible = false end
+    if d.sb   then d.sb   = false; d.box.Visible   = false end
+    if d.sbar then d.sbar = false; d.bar.Visible   = false end
+end
+ 
+local function buildLines(d, entry)
+    local lines = {}
+    local shownName = (d.player and C.DisplayNames) and d.player.DisplayName or d.name
+    if d.kind == 'creature' and typeof(d.tameName) == 'string' and d.tameName ~= '' then
+        shownName = shownName .. ' "' .. d.tameName .. '"'
+    end
+    local isBox = d.kind == 'turret' or d.kind == 'container'
+    if C.Compact then
+        local parts = { shownName }
+        if d.kind == 'creature' and typeof(d.level) == 'number' then
+            parts[1] = shownName..' Lv'..d.level
+        end
+        if C.Distance then table.insert(parts, string.format('%.0fm', entry.dist)) end
+        if isBox and C.Slots and typeof(d.slots) == 'number' then
+            local cap = typeof(d.capacity) == 'number' and d.capacity or nil
+            local t = d.slots .. '/' .. (cap and tostring(cap) or '?')
+            if cap and cap > 0 and d.slots >= cap then t = t .. ' FULL'
+            elseif d.slots == 0 then t = t .. ' EMPTY' end
+            table.insert(parts, t)
+        elseif C.Health and typeof(d.hp) == 'number' and typeof(d.maxhp) == 'number' and d.maxhp > 0 then
+            table.insert(parts, string.format('%d%%', math.floor(100 * d.hp / d.maxhp)))
+        end
+        table.insert(lines, table.concat(parts, ' · '))
+        if d.kind == 'creature' then table.insert(lines, classTag(d.class)) end
+        return lines
+    end
+ 
+    table.insert(lines, shownName)
+    if C.Distance then table.insert(lines, string.format('%.0f studs', entry.dist)) end
+    if C.Health and typeof(d.hp) == 'number' and typeof(d.maxhp) == 'number' then
+        table.insert(lines, 'HP '..number(d.hp)..' / '..number(d.maxhp))
+    end
+    if C.Tribe and typeof(d.tribe) == 'string' then
+        table.insert(lines, 'tribe: '..d.tribe)
+    end
+    if d.kind == 'creature' then
+        if typeof(d.level)  == 'number' then table.insert(lines, 'Lv '..d.level) end
+        if typeof(d.temper) == 'string' then
+            table.insert(lines, d.temper..(d.tameable and ' / tameable' or ''))
+        end
+        if typeof(d.diet)  == 'string' then table.insert(lines, d.diet) end
+        if typeof(d.state) == 'string' and d.state ~= '' then
+            table.insert(lines, 'state: '..d.state)
+        end
+        if typeof(d.torpor) == 'number' then
+            table.insert(lines, 'torpor '..number(d.torpor))
+        end
+        if d.class ~= 'wild' and typeof(d.owner) == 'string' and d.owner ~= '' then
+            table.insert(lines, 'owner: '..d.owner)
+        end
+        table.insert(lines, classTag(d.class))
+    end
+    if isBox then
+        if C.Ammo and (d.kind == 'turret' or d.category == 'AmmoBoxes')
+           and typeof(d.ammo) == 'number' then
+            table.insert(lines, 'ammo '..number(d.ammo)
+                ..(typeof(d.ammoCapacity) == 'number' and ' / '..number(d.ammoCapacity) or ''))
+        end
+        if C.Slots then
+            local cap = (typeof(d.capacity) == 'number' and d.capacity > 0) and d.capacity or nil
+            if typeof(d.slots) == 'number' then
+                local t = 'slots ' .. d.slots .. '/' .. (cap and tostring(cap) or '?')
+                if cap and d.slots >= cap then
+                    t = t .. '  FULL'
+                elseif d.slots == 0 then
+                    t = t .. '  EMPTY'
+                elseif cap and C.Occupancy then
+                    t = t .. string.format('  %.0f%%', 100 * d.slots / cap)
+                end
+                if typeof(d.slotAge) == 'number' and d.slotAge > 6 then
+                    t = t .. '  (' .. fmtAge(d.slotAge) .. ' ago)'
+                end
+                table.insert(lines, t)
+            elseif d.kind == 'container' and not C.HideUnknownSlots then
+                table.insert(lines, (cap and ('slots ?/' .. cap .. '  ') or '')
+                    .. 'not scanned (get within ' .. C.SlotNear .. ' studs)')
+            end
+        end
+        if C.ShowContents and d.kind == 'container' and type(d.items) == 'table' then
+            local age = typeof(d.itemsAge) == 'number' and d.itemsAge > 6 and ('  (' .. fmtAge(d.itemsAge) .. ' ago)') or ''
+            if #d.items == 0 then
+                table.insert(lines, 'contents: empty' .. age)
+            else
+                table.insert(lines, 'contents:' .. age)
+                local shown = math.min(#d.items, C.ContentLines)
+                for i = 1, shown do
+                    local it = d.items[i]
+                    table.insert(lines, string.format('  %dx %s', it.q, it.name))
+                end
+                if #d.items > shown then table.insert(lines, '  +' .. (#d.items - shown) .. ' more') end
+            end
+        end
+        if d.category == 'Forges' or d.category == 'Fuel' then
+            if typeof(d.stationStatus) == 'string' and d.stationStatus ~= '' then
+                local pr = typeof(d.stationProgress) == 'number' and string.format(' %.0f%%', d.stationProgress * 100) or ''
+                table.insert(lines, d.stationStatus .. pr)
+            end
+            if typeof(d.fuelSeconds) == 'number' and d.fuelSeconds > 0 then
+                table.insert(lines, string.format('fuel %dm', math.floor(d.fuelSeconds / 60)))
+            end
+        end
+        if typeof(d.enabled) == 'boolean' then
+            table.insert(lines, d.enabled and 'online' or 'offline')
+        end
+        if C.Owner and typeof(d.owner) == 'string' then
+            table.insert(lines, 'placed by '..d.owner)
+        end
+    end
+    return lines
+end
+ 
 local function renderFrame()
     local camera = workspace.CurrentCamera
     if not camera then return end
     updateDemo(camera)
-
+ 
     if C.Fly    ~= flyActive    then flyActive    = C.Fly;    protect('fly',    setFly,    flyActive) end
     if C.Noclip ~= noclipActive then noclipActive = C.Noclip; protect('noclip', setNoclip, noclipActive) end
     if C.Phase  ~= phaseActive  then phaseActive  = C.Phase;  protect('phase',  setPhase,  phaseActive) end
-
-    local tPoint
+    if C.Freecam ~= freecamActive then freecamActive = C.Freecam; protect('freecam', setFreecam, freecamActive) end
+ 
     if C.Aim then
-        local t, p = bestTarget()
-        tPoint = p
+        -- an aim error must never take the ESP down with it
+        local okA, t = pcall(bestTarget)
+        if not okA then
+            log('ERROR', 'aim: ' .. tostring(t))
+            t = nil
+        end
         D.aimTarget = t and (tracked[t] and tracked[t].name or tostring(t)) or 'none'
-        if p and C.AimLock then snapTo(p) end
     else
         D.aimTarget = 'off'
     end
-
+ 
     if C.Aim and C.ShowFov then
-        local dist = tPoint and (tPoint - camera.CFrame.Position).Magnitude or 60
-        dist = math.max(dist, 5)
+        -- ring = the FOV cone as a screen circle (vertical camera FOV)
         local half = math.rad(camera.FieldOfView) / 2
         local px = math.clamp(
-            2 * C.AimRadius * (camera.ViewportSize.Y / 2) / (dist * math.tan(half)),
-            40, 4000
+            2 * math.tan(math.rad(math.clamp(C.AimFov, 1, 89))) * (camera.ViewportSize.Y / 2) / math.tan(half),
+            20, 4000
         )
         fovRing.Size = UDim2.fromOffset(px, px)
         fovRing.Visible = true
     else
         fovRing.Visible = false
     end
-
+ 
     D.demoDrawn = 0; table.clear(D.rejected)
-    -- anti-overlap: track screen rects of container/turret labels already placed
-    -- (processed closest-first; further ones get label hidden on collision)
-    local placedLabelRects = {}
-    local function reject(reason) D.rejected[reason] = (D.rejected[reason] or 0) + 1 end
-    for _, d in pairs(tracked) do
-        d.label.Visible = false; d.box.Visible = false; d.bar.Visible = false
-    end
+    frameId += 1
     if not C.Enabled then
+        for _, d in pairs(tracked) do hideEntry(d) end
         status.Visible = C.Status
         status.Text = 'MNGO  //  OFF'
         return
     end
+    -- anti-overlap: screen rects of container/turret labels already placed
+    -- (closest first; a further one is hidden when it collides)
+    local placedLabelRects = {}
     local now = os.clock()
     local camPos = camera.CFrame.Position
-    table.clear(candidates)
+    local n = 0
     for o, d in pairs(tracked) do
         if not o:IsDescendantOf(workspace) or o == player.Character
             or ((d.kind == 'player' or d.kind == 'npc') and not o:FindFirstChildOfClass('Humanoid')) then
             remove(o); continue
         end
         local isDemo = o == demoTarget
-        if (d.kind == 'turret' and not C.Turrets)
-        or (d.kind == 'player' and not C.Players)
-        or (d.kind == 'npc'    and not C.NPCs) then
-            reject('category disabled'); continue
-        end
-        if d.kind == 'creature' then
-            if not C.Creatures then reject('creatures disabled'); continue end
-            -- mutex mode: 1=both, 2=wild only, 3=tamed only
-            if C.CreatureMode == 2 and d.class ~= 'wild'  then reject('mode wild');  continue end
-            if C.CreatureMode == 3 and d.class ~= 'tamed' then reject('mode tamed'); continue end
-            if typeof(d.level) == 'number' and d.level < C.MinCreatureLevel then
-                reject('under level floor'); continue
-            end
-        end
-        if (d.kind == 'container' or d.kind == 'turret') and not C.Containers and d.kind == 'container' then
-            reject('containers disabled'); continue
-        end
+        local blocked = espBlockReason(d)
+        if blocked then reject(blocked); continue end
         local pivot
         if isDemo then
             pivot = demoTarget.CFrame.Position
         else
-            local ok, p = pcall(function() return o:GetPivot().Position end)
-            if not ok or not p then reject('no bounds'); continue end
-            pivot = p
+            local ok, cf = pcall(o.GetPivot, o)
+            if not ok or not cf then reject('no bounds'); continue end
+            pivot = cf.Position
         end
         local distance = (camPos - pivot).Magnitude
         if distance > C.MaxDistance then reject('distance'); continue end
-        table.insert(candidates, { o = o, d = d, dist = distance, isDemo = isDemo })
+        n += 1
+        local e = candPool[n]
+        if not e then e = {}; candPool[n] = e end
+        e.o, e.d, e.dist, e.isDemo = o, d, distance, isDemo
+        candidates[n] = e
     end
+    for i = #candidates, n + 1, -1 do candidates[i] = nil end
     table.sort(candidates, function(a, b) return a.dist < b.dist end)
-    local limit = math.min(#candidates, C.MaxMarkers)
+    local limit = math.min(n, C.MaxMarkers)
     local turrets, humanoids, containers, creatures, drawn = 0, 0, 0, 0, 0
+    local refresh = math.max(C.RefreshInterval, 0.08)
     for i = 1, limit do
         local entry = candidates[i]; local o, d, isDemo = entry.o, entry.d, entry.isDemo
         if not isDemo then
@@ -2358,7 +2684,7 @@ local function renderFrame()
             elseif d.kind == 'creature'  then creatures += 1
             else                              humanoids += 1 end
         end
-        if now - d.last >= C.RefreshInterval then read(o, d); d.last = now end
+        if now - d.last >= refresh then read(o, d); d.last = now end
         if d.kind == 'container' or d.kind == 'turret' then
             local hasSlots = typeof(d.slots) == 'number'
             if C.HideEmpty and hasSlots and d.slots == 0 then reject('empty filter'); continue end
@@ -2369,7 +2695,7 @@ local function renderFrame()
             if C.HideTribe  and isOwnOrTribal(o, d) then D.teamHidden += 1; reject('team filter'); continue end
             if C.HideAllies and isAlly(o, d)        then D.allyHidden += 1; reject('ally filter'); continue end
         else
-            if C.HideTribe and creatureIsOwnTribe(o) then
+            if C.HideTribe and d.class == 'own' then
                 D.teamHidden += 1; reject('team filter'); continue
             end
         end
@@ -2385,90 +2711,36 @@ local function renderFrame()
         local low, high = project(camera, cf, size)
         if not low then reject('projection'); continue end
         local w, h = math.max(4, high.X - low.X), math.max(4, high.Y - low.Y)
-        local shownName = (d.player and C.DisplayNames) and d.player.DisplayName or d.name
-        local lines = {}
-        if C.Compact then
-            -- single packed line: name · lvl · dist · slots or hp fragment
-            local parts = { shownName }
-            if d.kind == 'creature' and typeof(d.level) == 'number' then
-                parts[1] = shownName..' Lv'..d.level
-            end
-            if C.Distance then table.insert(parts, string.format('%.0fm', entry.dist)) end
-            if (d.kind == 'turret' or d.kind == 'container') and C.Slots
-               and typeof(d.slots) == 'number' and typeof(d.capacity) == 'number' then
-                table.insert(parts, d.slots..'/'..d.capacity)
-            elseif C.Health and typeof(d.hp) == 'number' and typeof(d.maxhp) == 'number'
-                   and d.maxhp > 0 then
-                table.insert(parts, string.format('%d%%', math.floor(100 * d.hp / d.maxhp)))
-            end
-            table.insert(lines, table.concat(parts, ' · '))
-            if d.kind == 'creature' then
-                table.insert(lines, d.class == 'tamed' and 'TAMED' or 'WILD')
-            end
-        else
-            table.insert(lines, shownName)
-            if C.Distance then table.insert(lines, string.format('%.0f studs', entry.dist)) end
-            if C.Health and typeof(d.hp) == 'number' and typeof(d.maxhp) == 'number' then
-                table.insert(lines, 'HP '..number(d.hp)..' / '..number(d.maxhp))
-            end
-            if C.Tribe and typeof(d.tribe) == 'string' then
-                table.insert(lines, 'tribe: '..d.tribe)
-            end
-            if d.kind == 'creature' then
-                if typeof(d.level)  == 'number' then table.insert(lines, 'Lv '..d.level) end
-                if typeof(d.temper) == 'string' then
-                    table.insert(lines, d.temper..(d.tameable and ' / tameable' or ''))
-                end
-                if typeof(d.diet)  == 'string' then table.insert(lines, d.diet) end
-                if typeof(d.state) == 'string' and d.state ~= '' then
-                    table.insert(lines, 'state: '..d.state)
-                end
-                if typeof(d.torpor) == 'number' then
-                    table.insert(lines, 'torpor '..number(d.torpor))
-                end
-                table.insert(lines, d.class == 'tamed' and 'TAMED' or 'WILD')
-            end
-            if d.kind == 'turret' or d.kind == 'container' then
-                if C.Ammo and (d.kind == 'turret' or d.category == 'AmmoBoxes')
-                   and typeof(d.ammo) == 'number' then
-                    table.insert(lines, 'ammo '..number(d.ammo)
-                        ..(typeof(d.ammoCapacity) == 'number' and ' / '..number(d.ammoCapacity) or ''))
-                end
-                if C.Slots then
-                    -- drop the '?/?' noise when we have nothing real
-                    local hasAny = typeof(d.slots) == 'number' or typeof(d.capacity) == 'number'
-                    if hasAny or not C.HideUnknownSlots then
-                        local occ = typeof(d.slots)    == 'number' and number(d.slots)    or '?'
-                        local cap = typeof(d.capacity) == 'number' and number(d.capacity) or '?'
-                        table.insert(lines, 'slots '..occ..'/'..cap)
-                    end
-                end
-                if C.Occupancy and typeof(d.slots) == 'number'
-                   and typeof(d.capacity) == 'number' and d.capacity > 0 then
-                    table.insert(lines, string.format('%.0f%% full', 100 * d.slots / d.capacity))
-                end
-                if typeof(d.enabled) == 'boolean' then
-                    table.insert(lines, d.enabled and 'online' or 'offline')
-                end
-                if C.Owner and typeof(d.owner) == 'string' then
-                    table.insert(lines, 'placed by '..d.owner)
-                end
-            end
-        end
-        d.color = colorFor(d.kind, d.category)
+ 
+        d.frame = frameId
         if d.kind == 'creature' then
-            d.color = (d.class == 'tamed') and Colors.tamed or Colors.wild
+            d.color = classColor(d.class)
+        else
+            d.color = colorFor(d.kind, d.category)
         end
-        local labelWidth = math.max(140, math.min(360, w + 60))
-        d.label.Text = table.concat(lines, '\n')
-        d.label.TextSize = C.TextSize
-        d.label.TextColor3 = C.TextUsesCategory and d.color or Colors.text
-        d.label.Size = UDim2.fromOffset(labelWidth, math.max(20, #lines * (C.TextSize + 4)))
-        d.label.TextTransparency = 1 - C.TextOpacity / 100
-        d.label.TextStrokeTransparency = C.Outline and math.max(0.15, 1 - C.TextOpacity / 100) or 1
-        -- anti-overlap for container/turret clutter
-        local labelW = d.label.Size.X.Offset
-        local labelH = math.max(20, #lines * (C.TextSize + 4))
+        -- text is rebuilt ~8x per second; position and boxes follow every frame
+        if now - (d.textAt or -1) >= 0.12 then
+            d.textAt = now
+            local lines = buildLines(d, entry)
+            local txt = table.concat(lines, '\n')
+            d.lineCount = #lines
+            if d.txt ~= txt then d.txt = txt; d.label.Text = txt end
+            local ts = C.TextSize
+            if d.ts ~= ts then d.ts = ts; d.label.TextSize = ts end
+            local tc = C.TextUsesCategory and d.color or Colors.text
+            if d.tc ~= tc then d.tc = tc; d.label.TextColor3 = tc end
+            local lw = math.max(140, math.min(360, math.floor(w + 60)))
+            local lh = math.max(20, d.lineCount * (C.TextSize + 4))
+            if d.lw ~= lw or d.lh ~= lh then
+                d.lw, d.lh = lw, lh
+                d.label.Size = UDim2.fromOffset(lw, lh)
+            end
+            local tt = 1 - C.TextOpacity / 100
+            if d.tt ~= tt then d.tt = tt; d.label.TextTransparency = tt end
+            local st = C.Outline and math.max(0.15, tt) or 1
+            if d.st ~= st then d.st = st; d.label.TextStrokeTransparency = st end
+        end
+        local labelW, labelH = d.lw or 140, d.lh or 20
         local labelX = low.X + w / 2 - labelW / 2
         local labelY = low.Y - 4 - labelH
         local showLabel = true
@@ -2481,26 +2753,39 @@ local function renderFrame()
             end
         end
         d.label.Position = UDim2.fromOffset(low.X + w / 2, low.Y - 4)
-        d.label.Visible = showLabel
+        setShown(d, 'sl', d.label, showLabel)
         if showLabel and (d.kind == 'container' or d.kind == 'turret') then
             table.insert(placedLabelRects, { x = labelX, y = labelY, w = labelW, h = labelH })
         end
         if isDemo then D.demoDrawn = 1 else drawn += 1 end
-
+ 
         if C.Boxes then
             d.box.Position = UDim2.fromOffset(low.X, low.Y)
             d.box.Size     = UDim2.fromOffset(w, h)
-            local length = math.max(C.BoxThickness, math.min(18, math.min(w, h) * 0.3))
-            for _, c in ipairs(d.corners) do
-                c.line.Size = c.horizontal
-                    and UDim2.fromOffset(length, C.BoxThickness)
-                    or  UDim2.fromOffset(C.BoxThickness, length)
-                c.line.BackgroundColor3 = d.color
+            local wi, hi, bt = math.floor(w + 0.5), math.floor(h + 0.5), C.BoxThickness
+            if d.bw ~= wi or d.bh ~= hi or d.bt ~= bt then
+                d.bw, d.bh, d.bt = wi, hi, bt
+                local length = math.max(bt, math.min(18, math.min(w, h) * 0.3))
+                for _, c in ipairs(d.corners) do
+                    c.line.Size = c.horizontal
+                        and UDim2.fromOffset(length, bt)
+                        or  UDim2.fromOffset(bt, length)
+                end
             end
-            d.fillBox.BackgroundColor3 = d.color
-            d.fillBox.BackgroundTransparency = 1 - C.FillOpacity / 100
-            d.fillBox.Visible = C.BoxFill
-            d.box.Visible = true
+            if d.boxColor ~= d.color then
+                d.boxColor = d.color
+                for _, c in ipairs(d.corners) do c.line.BackgroundColor3 = d.color end
+                d.fillBox.BackgroundColor3 = d.color
+            end
+            local fillSig = C.BoxFill and (1 - C.FillOpacity / 100) or -1
+            if d.fillSig ~= fillSig then
+                d.fillSig = fillSig
+                if C.BoxFill then d.fillBox.BackgroundTransparency = fillSig end
+                d.fillBox.Visible = C.BoxFill
+            end
+            setShown(d, 'sb', d.box, true)
+        else
+            setShown(d, 'sb', d.box, false)
         end
         if C.HealthBars and typeof(d.hp) == 'number'
            and typeof(d.maxhp) == 'number' and d.maxhp > 0 then
@@ -2509,31 +2794,42 @@ local function renderFrame()
             d.bar.Size     = UDim2.fromOffset(3, h)
             d.fill.Size    = UDim2.fromScale(1, ratio)
             d.fill.BackgroundColor3 = Colors.barBad:Lerp(Colors.barGood, ratio)
-            d.bar.Visible  = true
+            setShown(d, 'sbar', d.bar, true)
+        else
+            setShown(d, 'sbar', d.bar, false)
         end
+    end
+    -- everything that was not drawn this frame gets hidden (only touches entries that were visible)
+    for _, d in pairs(tracked) do
+        if d.frame ~= frameId then hideEntry(d) end
     end
     local flags = {}
     if C.Fly    then table.insert(flags, 'FLY')   end
     if C.Phase  then table.insert(flags, 'PHASE') end
+    if C.Freecam then table.insert(flags, 'FREECAM') end
     if C.Noclip then table.insert(flags, 'NOCLIP') end
     if C.Aim    then
-        table.insert(flags, C.AimLock and 'LOCK' or (C.AimSilent and 'SILENT' or 'SNAP'))
+        table.insert(flags, 'AIM ' .. string.upper(C.AimMode))
     end
     status.Visible = C.Status
-    status.TextColor3 = Palette.accent
+    status.TextColor3 = Colors.fov
     status.Text = string.format(
         'MNGO  //  tur %d · con %d · crt %d · hum %d · live %d%s',
         turrets, containers, creatures, humanoids, drawn,
         #flags > 0 and ('  //  '..table.concat(flags, ' ')) or ''
     )
-    containerStatus.Text = string.format(
-        'containers %d · cap %d · net %d (aim %d / other %d) · sent %d · dropped %d',
-        containers, D.capConfig, D.slotNet, D.slotNetAim, D.slotNetOther,
-        D.slotNetSent, D.slotNetDrop
-    )
+    D.containersShown = containers
     D.drawn = drawn; D.frames += 1
 end
-connect(RunService.RenderStepped, function()
+ 
+-- Bound after the game camera (Camera + 1), the aim lock (Camera + 2) and the
+-- freecam (Camera + 3), so boxes are projected with the camera the frame is
+-- actually rendered with.  A plain RenderStepped connection ran before the aim
+-- lock moved the camera: the ESP trailed by a frame.
+local ESP_BIND = 'MNGOEsp'
+pcall(function() RunService:UnbindFromRenderStep(ESP_BIND) end)
+RunService:BindToRenderStep(ESP_BIND, Enum.RenderPriority.Camera.Value + 4, function()
+    if not running then return end
     local ok, err = pcall(renderFrame)
     if not ok then
         D.frameErrors += 1
@@ -2541,109 +2837,110 @@ connect(RunService.RenderStepped, function()
         log('ERROR', 'render frame: '..tostring(err))
     end
 end)
-
+ 
 --==================================================================
 --  DIAGNOSTICS PANEL REFRESH
 --==================================================================
 task.spawn(function()
     while running do
         protect('diag', function()
-            local parts = {
-                string.format('registered %d  //  drawn %d  //  frames %d  //  errors %d',
-                    D.registered, D.drawn, D.frames, D.frameErrors),
-                string.format('net %s  //  BuildDefs %s  //  Registry %s',
-                    Net and 'ok' or 'missing',
-                    BuildDefs and 'ok' or 'missing',
-                    CreatureRegistry and 'ok' or 'missing'),
-                string.format('replies  aim %d / other %d  //  sent %d  //  drops %d',
-                    D.slotNetAim, D.slotNetOther, D.slotNetSent, D.slotNetDrop),
-                string.format('hook %s  //  preset %s  //  phased %d',
-                    D.hookInstalled and 'installed' or (canHook and 'off' or 'unsupported'),
-                    canSave and 'enabled' or 'unsupported',
-                    D.phased),
-                string.format('aim target: %s', D.aimTarget),
-            }
-            diag.Text = table.concat(parts, '\n')
+            if containerStatusLabel then
+                local scanned, withItems = 0, 0
+                for _, m in pairs(contMem) do
+                    if m.used then scanned += 1 end
+                    if m.items then withItems += 1 end
+                end
+                containerStatusLabel:SetText(string.format(
+                    'boxes shown %d · counted %d · contents seen %d · requests %d · no reply %d\nserver answers inside ~10 studs only; open a box to record its items',
+                    D.containersShown, scanned, withItems, D.slotNetSent, D.slotNetDrop
+                ))
+            end
+            if aimStatusLabel then
+                aimStatusLabel:SetText(string.format(
+                    '%s  //  mode %s  //  part %s\ntarget: %s\nhook %s',
+                    C.Aim and 'ON' or 'OFF', C.AimMode, C.AimPart, D.aimTarget,
+                    D.hookInstalled and 'installed' or (canHook and 'off' or 'unsupported')))
+            end
+            if moveStatusLabel then
+                local on = {}
+                if C.Fly then table.insert(on, 'fly') end
+                if C.Noclip then table.insert(on, 'noclip') end
+                if C.Phase then table.insert(on, string.format('phase (%d parts)', D.phased)) end
+                if C.Freecam then table.insert(on, 'freecam') end
+                moveStatusLabel:SetText(#on > 0 and ('active: ' .. table.concat(on, ', ')) or 'all movement off')
+            end
+            if diagLabel then
+                local parts = {
+                    string.format('registered %d  //  drawn %d  //  frames %d  //  errors %d',
+                        D.registered, D.drawn, D.frames, D.frameErrors),
+                    string.format('net %s  //  BuildDefs %s  //  Registry %s',
+                        Net and 'ok' or 'missing',
+                        BuildDefs and 'ok' or 'missing',
+                        CreatureRegistry and 'ok' or 'missing'),
+                    string.format('replies  aim %d / other %d  //  sent %d  //  drops %d',
+                        D.slotNetAim, D.slotNetOther, D.slotNetSent, D.slotNetDrop),
+                    string.format('hook %s  //  phased %d',
+                        D.hookInstalled and 'installed' or (canHook and 'off' or 'unsupported'),
+                        D.phased),
+                    string.format('aim target: %s', D.aimTarget),
+                }
+                diagLabel:SetText(table.concat(parts, '\n'))
+            end
         end)
         task.wait(0.5)
     end
 end)
-
+ 
 --==================================================================
 --  INPUT ROUTING
+--  Menu / fly / noclip / phase / aim / aim-mode / unload keys are library
+--  KeyPickers now. Only the MB1 -> aim click (Silent yaw / Snap) stays here.
 --==================================================================
-local function toggleBindResolve(input, processed)
-    -- capture flow
-    if capturing then
-        if input.KeyCode == Enum.KeyCode.Escape
-           and input.UserInputType == Enum.UserInputType.Keyboard then
-            if bindLabels[capturing] then
-                bindLabels[capturing].Text = bindName(Binds[capturing])
-                bindLabels[capturing].BackgroundColor3 = Palette.field
-            end
-            capturing = nil; return true
-        end
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.MouseButton2
-        or input.UserInputType == Enum.UserInputType.MouseButton3 then
-            Binds[capturing] = { mouse = input.UserInputType }
-        elseif input.KeyCode ~= Enum.KeyCode.Unknown then
-            Binds[capturing] = { key = input.KeyCode }
-        else
-            return true
-        end
-        if bindLabels[capturing] then
-            bindLabels[capturing].Text = bindName(Binds[capturing])
-            bindLabels[capturing].BackgroundColor3 = Palette.field
-        end
-        capturing = nil
-        return true
-    end
-
-    if processed then return false end
-    if isTyping() then return false end
-
-    local function toggleKey(k)
-        C[k] = not C[k]; refreshAllControls()
-    end
-
-    if bindMatches(Binds.Menu, input) or bindMatches(Binds.MenuAlt, input) then
-        menu.Visible = not menu.Visible; return true
-    end
-    if bindMatches(Binds.Unload, input) then
-        GUI:Destroy(); return true
-    end
-    if bindMatches(Binds.Fly,    input) then toggleKey('Fly');    return true end
-    if bindMatches(Binds.Phase,  input) then toggleKey('Phase');  return true end
-    if bindMatches(Binds.Noclip, input) then toggleKey('Noclip'); return true end
-    if bindMatches(Binds.Aim,    input) then toggleKey('Aim');    return true end
-    if bindMatches(Binds.AimMode,input) then
-        C.AimSilent = not C.AimSilent; C.AimLock = false
-        refreshAllControls(); return true
-    end
-    return false
-end
-
 connect(UIS.InputBegan, function(input, processed)
-    local consumed = toggleBindResolve(input, processed)
-    if consumed then return end
     if processed then return end
-    if input.UserInputType == Enum.UserInputType.MouseButton1 and C.Aim and not C.AimLock then
+    if UIS:GetFocusedTextBox() ~= nil then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and C.Aim and C.AimMode ~= 'Lock' then
         fireAim()
     end
 end)
-
+ 
 --==================================================================
---  BOOT MESSAGE
+--  TEARDOWN (Library:Unload, the Unload key, or the overlay being destroyed)
 --==================================================================
-applyAccent(Palette.accent)
--- if the loaded preset has any graphics tweak enabled, apply now
-if C.GfxHideGrass or C.GfxHideLeaves or C.GfxHideTrees or C.GfxHideRocks
-   or C.GfxHideWater or C.GfxNoFog or C.GfxNoShadows or C.GfxFullBright then
-    protect('gfx-boot', function() gfxRefresh() end)
+teardown = function()
+    if not running then return end
+    running = false
+    pcall(function() RunService:UnbindFromRenderStep(AIM_BIND) end)
+    pcall(function() RunService:UnbindFromRenderStep(ESP_BIND) end)
+    pcall(function() RunService:UnbindFromRenderStep(FB_BIND) end)
+    if type(genv.MNGO_HOOK) == 'table' then genv.MNGO_HOOK.handler = nil end
+    genv.MNGO_UNLOAD = nil
+    for _, c in ipairs(connections) do c:Disconnect() end
+    table.clear(connections)
+    if flyActive    then pcall(setFly,    false) end
+    if noclipActive then pcall(setNoclip, false) end
+    if phaseActive  then pcall(setPhase,  false) end
+    if freecamActive then pcall(setFreecam, false) end
+    pcall(function() RunService:UnbindFromRenderStep(FC_BIND) end)
+    pcall(function() CAS:UnbindAction(FC_SINK) end)
+    pcall(gfxRestoreAll)
+    if demoTarget then pcall(function() demoTarget:Destroy() end); demoTarget = nil end
+    table.clear(tracked)
+    -- the shared __namecall layer cannot be removed; its handler is cleared so it passes everything through
+    if GUI.Parent then GUI:Destroy() end
+    print('[MNGO V49.1] unloaded')
 end
-log('INFO', 'MNGO V48 ready.')
-print(('[MNGO V48] loaded. silent %s · preset %s'):format(
-    D.hookInstalled and 'hook' or 'yaw',
-    canSave and (loadedOk and 'loaded' or 'enabled') or 'unsupported'
-))
+Library:OnUnload(teardown)
+ 
+--==================================================================
+--  BOOT
+--==================================================================
+-- applies the autoload config (if one is marked); toggles fire OnChanged on load,
+-- so graphics tweaks saved in the config are re-applied through queueGfx
+SaveManager:LoadAutoloadConfig()
+ 
+log('INFO', 'MNGO V49.1 ready.')
+genv.MNGO_DEBUG = { D = D, tracked = tracked, contMem = contMem, capByStruct = capByStruct, idIndex = idIndex, C = C, Toggles = Toggles, Options = Options, Library = Library,
+    freecamNudge = function(v) fcPos = fcPos + v end }  -- inspection handle
+print(('[MNGO V49.1] loaded. silent %s'):format(D.hookInstalled and 'hook' or 'yaw'))
+ 
