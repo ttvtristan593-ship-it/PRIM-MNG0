@@ -1,19 +1,33 @@
--- MNGO SCRIPT source  |  V51  |  MNGO V48 logic on the Linoria-style MNGO library
+-- MNGO SCRIPT source  |  V52  |  MNGO V48 logic on the Linoria-style MNGO library
 -- Game: PRIMAL: Evolved (reads modules under ReplicatedStorage.BadWave)
 --
--- [V51 release 2026-12-18]  confirmed-live features only (PRIMAL: Evolved), on top of the V51 base below:
---          * Automation tab: crafting route (walker fix, path-finding walk), auto craft with the searchable
---            CraftDefs recipe list, route spots, inventory buttons (sort / merge / take all / put all)
---          * auto rejoin and resume (confirmed for a leave to the lobby only; a kick is NOT covered)
---          * respawn escape with the bed dropdown (hotbar + pack into a Vault and back; armor in the equipment
---            slots is untested)
---          * Graphics: clear water, full bright underwater fix
---          * ESP: resource ESP
---          * new MNG0 logo
---          NOT in this release (code is present in the V52 work file but gated off and hidden): auto farm and
---          farm spots, food / water finder, auto eat / drink, stepped / fast travel, mount turn / speed,
---          anti-aim, desync, triggerbot, auto armor, auto pickup, breeding farm, movement extras, misc tab,
---          aimbot / silent-aim changes from the V52 work, fly / noclip speed caps. RELEASE below is the switch.
+-- [V52 release gate ON: auto armor and triggerbot were confirmed live and are available; the other unconfirmed features are locked and hidden]
+-- [V52 vs the V51 release]  confirmed live on PRIMAL: Evolved (2026-12-17/18) and switched ON:
+--          * anti AFK (the game's Idled connections fired, kicks blocked counter went up; keepalive every 240 s)
+--          * auto rejoin keeps its saved state across a leave to the lobby (a KICK is not covered)
+--          * respawn escape: hotbar + pack into a Vault, die, respawn at the picked bed (or the bed nearest the crafters),
+--            hop back (terrain-checked stepped hops, 20 studs, 1.1 s apart), take out only what was stashed
+--          * bed scan + name dropdown, clear water, underwater fullbright fix, new logo
+--          NOT confirmed, shipped OFF and locked by F.RELEASE.lockedOff (flip a key there to ship it): anti-aim sway, counter
+--          anti-aim aim, triggerbot, auto find water / food, auto eat / drink, auto farm and farm spots, stepped Fast travel,
+--          mount turn / speed, desync, auto armor, auto pickup, breeding farm, movement extras, Misc helpers.
+--          Armor in the equipment slots of the respawn stash is untested (nothing equippable was available).
+--          Why locked: both server kicks on 2026-12-18 ("disconnected for unusual activity") came from an unchecked hop test
+--          that landed inside terrain; hop landings now need free space and a floor, and abort if the height drops.
+-- [V52]    NEW (built from the game's own client code; live check pending the PRIMAL rejoin):
+--          * Misc tab: auto sprint (SetSprint), no fall damage (fall-speed cap below the safe impact
+--            speed), anti knockback, no sand blind (BW_SandBlind), auto armor (MoveItem inv->equip,
+--            durability %, same piece only, spare on break), anti AFK, FPS cap, rejoin, server hop.
+--          * Movement extras: walk on water, auto walk, high jump, dash, instant turn, copy position,
+--            freecam teleport (stepped at 22 studs/s, then leaves freecam).
+--          * Automation tab: breeding farm (TameStore + TameAction feed/claim/care/follow), auto craft
+--            (searchable CraftDefs recipe list, Craft remote).
+--          * Fly and Noclip are capped at 24 studs/s (the speed the server accepts without MovePull).
+--          * Aim part: Legs, Feet / boots, Hands. Silent aim no longer turns the character when the
+--            hook is active (same targeting as the aimbot, camera never moves).
+--          * Triggerbot (own FOV ring / range / delay), Desync (fake lag through the physics sender
+--            rate), Auto pickup (PickUpItem / PickUpAllNearby).
+--          * all hotkeys blank by default.
 -- [V51]    * every hotkey (Fly, Noclip, Phase, Freecam, Aimbot, Cycle aim mode) starts blank
 --            ('None'); users bind their own. Unload keeps End, the menu key keeps RightShift.
 --            A saved config still restores whatever keys it contains.
@@ -119,7 +133,7 @@ pcall(function() BuildDefs        = require(RS.BadWave.Shared.BuildDefs) end)
 pcall(function() Interact         = require(RS.BadWave.Client.InteractController) end)
 pcall(function() CreatureRegistry = require(RS.BadWave.Shared.Registry.Creatures) end)
 
-local F = {}   -- feature entry points (filled in by the feature block)
+local F = {}   -- feature entry points (filled in by the V52 feature block)
 F.resGroups = {
     { key = 'Metal',     label = 'Metal ore',          types = { 'MetalRock', 'RichMetalRock' },  color = Color3.fromRGB(176, 190, 214) },
     { key = 'Stone',     label = 'Stone',              types = { 'Rock', 'SmallStone', 'RiverRock' }, color = Color3.fromRGB(150, 150, 150) },
@@ -240,7 +254,8 @@ local TurretCats = {
 
 -- aimbot dropdown values (shared by the menu and the aim logic)
 local AimModeNames       = { 'Silent', 'Lock', 'Snap' }
-local AimPartNames       = { 'Head', 'Chest', 'Body center', 'Root', 'Closest to crosshair' }
+local AimPartNames       = { 'Head', 'Chest', 'Body center', 'Root', 'Legs', 'Feet / boots', 'Hands', 'Closest to crosshair' }
+local MOVE_SPEED_CAP     = 24   -- studs/s: highest sustained speed the server's movement guard accepted (MovePull reason 'speed')
 local AimActivationNames = { 'Always', 'Holding fire (LMB)', 'Holding aim (RMB)' }
 local AimPriorityNames   = { 'Balanced', 'Closest to crosshair', 'Closest distance', 'Lowest health' }
 
@@ -269,10 +284,11 @@ local Defaults = {
     AimPlayers = true, AimCreatures = true,
     AimWild = true, AimTamed = true, AimSleepersOnly = false,
     AimMinLevel = 0, AimSkipOwnTribe = true, AimVisibleOnly = false,
-    AimPrediction = true, AimLeadMs = 50, AimStickiness = 0.4,
+    AimPrediction = true, AimLeadMs = 50, AimStickiness = 0.4, AimCounterAA = false,
+    WeaponProfiles = true, NoRecoil = false, RecoilKeep = 0,
     AimTurnBody = true,
     -- Movement
-    Fly = false, FlySpeed = 70, FlyBoost = 3, Noclip = false, NoclipSpeed = 22,
+    Fly = false, FlySpeed = 20, Noclip = false, NoclipSpeed = 20,
     -- client / misc
     AutoSprint = false, NoFall = false, AntiKnockback = false, NoSandBlind = false,
     AutoArmor = false, ArmorReplaceAt = 25, ArmorSameOnly = false, ArmorSpare = true,
@@ -281,6 +297,7 @@ local Defaults = {
     WalkOnWater = false, AutoWalk = false, HighJump = false, HighJumpHeight = 16,
     Dash = false, DashSpeed = 45, DashTime = 0.18, InstantTurn = false,
     -- automation
+    TriggerBot = false, TriggerBow = false, TriggerWallCheck = true, TriggerFov = 3, TriggerRange = 150, TriggerDelay = 60, TriggerInterval = 110, ShowTriggerFov = true,
     Desync = false, DesyncRate = 3, DesyncPauseShooting = true,
     AutoPickup = false, PickupRange = 8,
     BreedFarm = false, BreedRange = 40, BreedFeedBelow = 50, BreedWalk = true, BreedAlerts = true, BreedWarn = true,
@@ -321,6 +338,7 @@ local DefaultColors = {
     barGood = Color3.fromRGB( 90,255,130),
     barBad  = Color3.fromRGB(255, 70, 70),
     fov     = Color3.fromRGB(190,130,255),
+    trig    = Color3.fromRGB(255,210, 80),
 }
 
 -- per-type toggles and colours for containers and turrets
@@ -341,27 +359,32 @@ end
 --==================================================================
 local C                = table.clone(Defaults)
 
--- V51 release switch: features that were not confirmed live stay off and hidden. Locked toggles cannot be
+-- V52 release switch: features that were not confirmed live stay off and hidden. Locked toggles cannot be
 -- switched on, not even by a saved config or the rejoin resume list.
-local RELEASE = {
+F.RELEASE = {
     lockedOff = {
-        'AutoSprint', 'NoFall', 'AntiKnockback', 'NoSandBlind', 'AutoArmor', 'AntiAfk', 'FpsCapOn',
+        'AutoSprint', 'NoFall', 'AntiKnockback', 'NoSandBlind', 'FpsCapOn',
         'WalkOnWater', 'AutoWalk', 'HighJump', 'Dash', 'InstantTurn', 'Desync', 'DesyncPauseShooting', 'AutoPickup',
         'BreedFarm', 'AutoFarm', 'FarmUseSpots', 'FarmPutAway', 'MountInstantTurn', 'MountSpeed',
-        'AutoEat', 'AutoDrink', 'AutoFindWater',
+        'AutoEat', 'AutoDrink', 'AutoFindWater', 'AutoFindFood', 'AntiAim', 'AimCounterAA',
     },
     hiddenGroups = {
-        Extras = true, ['Ridden dinos'] = true, Client = true, ['Auto armor'] = true, ['Desync and pickup'] = true,
+        Extras = true, ['Ridden dinos'] = true, ['Desync and pickup'] = true,
         Session = true, ['Auto farm'] = true, ['Farm spots and put-away'] = true, ['Breeding farm'] = true,
-        ['Auto eat and drink'] = true, ['Find water and food'] = true,
+        ['Auto eat and drink'] = true, ['Find water and food'] = true, ['Anti-aim (subtle)'] = true,
     },
 }
-RELEASE.locked = {}
-for _, k in ipairs(RELEASE.lockedOff) do
-    RELEASE.locked[k] = true
+-- gate = true: the keys in lockedOff cannot be switched on and the groups in hiddenGroups are hidden (the V51 public release).
+-- gate = false (this build): every group is visible and every toggle can be switched on and off, but the keys in
+-- lockedOff still DEFAULT to off, so nothing unconfirmed starts running by itself.
+F.RELEASE.gate = true
+F.RELEASE.locked = {}
+for _, k in ipairs(F.RELEASE.lockedOff) do
+    if F.RELEASE.gate then F.RELEASE.locked[k] = true end
     Defaults[k] = false
     C[k] = false
 end
+if not F.RELEASE.gate then F.RELEASE.hiddenGroups = {} end
 C.RouteTravel = 'Walk'
 local Colors           = table.clone(DefaultColors)
 local tracked          = {}
@@ -986,6 +1009,15 @@ local fovRing = frame(overlay, {
 })
 round(fovRing, 9999)
 local fovStroke = new('UIStroke', fovRing, { Thickness = 1, Color = Colors.fov })
+local trigRing = frame(overlay, {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position    = UDim2.fromScale(0.5, 0.5),
+    Size        = UDim2.fromOffset(40, 40),
+    BackgroundTransparency = 1,
+    Visible = false, ZIndex = 1,
+})
+round(trigRing, 9999)
+local trigStroke = new('UIStroke', trigRing, { Thickness = 1, Color = Colors.trig })
 
 
 --==================================================================
@@ -996,7 +1028,7 @@ local fovStroke = new('UIStroke', fovRing, { Thickness = 1, Color = Colors.fov }
 --==================================================================
 local Window = Library:CreateWindow({
     Title = 'MNGO',
-    Footer = 'V51  //  PRIMAL: Evolved',
+    Footer = 'V52  //  PRIMAL: Evolved',
     Icon = (function()
         -- window logo: the MNG0 Club badge, written to the executor workspace once and loaded as a custom asset
         local LOGO = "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"
@@ -1040,18 +1072,18 @@ local Tabs = {
     ESP          = Window:AddTab('ESP',        'eye'),
     Combat       = Window:AddTab('Combat',     'crosshair'),
     Movement     = Window:AddTab('Movement',   'move'),
+    Misc         = Window:AddTab('Misc',       'wrench'),
     Automation   = Window:AddTab('Automation', 'bot'),
     Graphics     = Window:AddTab('Graphics',   'monitor'),
     Config       = Window:AddTab('Config',     'sliders-horizontal'),
     ['UI Settings'] = Window:AddTab('UI Settings', 'settings'),
 }
-Tabs.Misc = Tabs.Automation   -- the hidden helper groupboxes of the work build attach here; none of them is visible in the release
 for _, tab in pairs(Tabs) do
     for _, method in ipairs({ 'AddLeftGroupbox', 'AddRightGroupbox' }) do
         local orig = tab[method]
         tab[method] = function(self, name, ...)
             local box = orig(self, name, ...)
-            if RELEASE.hiddenGroups[name] then pcall(function() box:SetVisible(false) end) end
+            if F.RELEASE.hiddenGroups[name] then pcall(function() box:SetVisible(false) end) end
             return box
         end
     end
@@ -1072,7 +1104,7 @@ end
 local function addToggle(box, key, label, tooltip, onChange)
     local t = box:AddToggle(key, { Text = label, Default = Defaults[key], Tooltip = tooltip })
     t:OnChanged(function()
-        if RELEASE.locked[key] then
+        if F.RELEASE.locked[key] then
             C[key] = false
             if Toggles[key].Value then Toggles[key]:SetValue(false) end
             return
@@ -1115,6 +1147,7 @@ local function addColor(owner, key, title)
     Options[idx]:OnChanged(function()
         Colors[key] = Options[idx].Value
         if key == 'fov' then fovStroke.Color = Colors.fov end
+        if key == 'trig' then trigStroke.Color = Colors.trig end
     end)
 end
 
@@ -1138,8 +1171,10 @@ local HotkeyDefaults = {
     InstantTurnKey= { 'None', 'Toggle' },
     DashKey       = { 'None', 'Press'  },
     CopyPosKey    = { 'None', 'Press'  },
+    FreecamTpKey  = { 'None', 'Press'  },
     RejoinKey     = { 'None', 'Press'  },
     HopKey        = { 'None', 'Press'  },
+    TriggerKey    = { 'None', 'Toggle' },
     DesyncKey     = { 'None', 'Toggle' },
     PickupKey     = { 'None', 'Toggle' },
     RouteKey      = { 'None', 'Toggle' },
@@ -1278,7 +1313,7 @@ do
     )
 
     local cbRange = Tabs.Combat:AddLeftGroupbox('Range & FOV')
-    addSlider(cbRange, 'AimFov', 'FOV', 5, 90, 0, ' deg', 'angle from the crosshair a target must be inside')
+    addSlider(cbRange, 'AimFov', 'FOV', 1, 90, 0, ' deg', 'angle from the crosshair a target must be inside')
     addSlider(cbRange, 'AimMaxDistance', 'Max distance', 20, 1200, 0, ' studs')
     addColor(addToggle(cbRange, 'ShowFov', 'Show FOV ring'), 'fov', 'FOV ring / status colour')
 
@@ -1302,7 +1337,21 @@ do
 
     local cbPredict = Tabs.Combat:AddRightGroupbox('Prediction')
     addToggle(cbPredict, 'AimPrediction', 'Lead moving targets')
+    addToggle(cbPredict, 'AimCounterAA', 'Counter anti-aim (aim at the centre of a sway)',
+        'unverified against a real anti-aim user: when a player target jitters or sways, aims at the least-squares centre of its last 0.9 s instead of its current spot')
     addSlider(cbPredict, 'AimLeadMs', 'Lead time', 0, 200, 0, ' ms', 'uncalibrated: tune against your weapon projectile speed')
+
+    local cbTrig = Tabs.Combat:AddRightGroupbox('Triggerbot')
+    addToggleKey(addToggle(cbTrig, 'TriggerBot', 'Triggerbot',
+        'clicks for you while a valid target is inside the small cone below. uses the aimbot target filters, target part and visible-only. idle while typing, in menus or in freecam'),
+        'TriggerKey', HotkeyDefaults.TriggerKey[1], 'Triggerbot')
+    addToggle(cbTrig, 'TriggerBow', 'Bow mode (draw and release)', 'off by default: with a bow held the triggerbot does nothing. on: draws the bow when a target is in the cone, releases at full draw. needs silent aim on to place the arrow. unverified')
+    addToggle(cbTrig, 'TriggerWallCheck', 'Wall check', 'only click when the target is visible: a raycast from the camera to the aim point must not hit a wall or terrain')
+    addSlider(cbTrig, 'TriggerFov', 'Trigger FOV', 0.5, 15, 1, ' deg', 'its own cone around the crosshair, separate from the aimbot FOV')
+    addSlider(cbTrig, 'TriggerRange', 'Max range', 20, 600, 0, ' studs')
+    addSlider(cbTrig, 'TriggerDelay', 'Reaction delay', 0, 400, 0, ' ms', 'how long a target has to stay in the cone before it fires')
+    addSlider(cbTrig, 'TriggerInterval', 'Click interval', 60, 500, 0, ' ms', 'time between clicks while the target stays in the cone (semi-auto weapons need a fresh click)')
+    addColor(addToggle(cbTrig, 'ShowTriggerFov', 'Show trigger ring'), 'trig', 'Trigger ring colour')
 end
 
 --------------------------------------------------------------------
@@ -1311,14 +1360,15 @@ end
 do
     local mvFly = Tabs.Movement:AddLeftGroupbox('Fly')
     addToggleKey(addToggle(mvFly, 'Fly', 'Fly'), 'FlyKey', HotkeyDefaults.FlyKey[1], 'Fly')
-    addSlider(mvFly, 'FlySpeed', 'Fly speed', 10, 400, 0, '')
-    addSlider(mvFly, 'FlyBoost', 'Shift boost', 1, 8, 1, 'x', 'speed multiplier while holding shift')
-    mvFly:AddLabel('wasd relative to camera · space up · left ctrl down · shift boost', true)
+    addSlider(mvFly, 'FlySpeed', 'Fly speed', 4, MOVE_SPEED_CAP, 0, ' studs/s',
+        'capped at the fastest speed the server accepts without pulling you back (about 24 studs/s)')
+    mvFly:AddLabel('wasd relative to camera · space up · left ctrl down. speed is capped at the highest value the server does not rubber-band', true)
 
     local mvNoclip = Tabs.Movement:AddLeftGroupbox('Noclip')
     addToggleKey(addToggle(mvNoclip, 'Noclip', 'Noclip'), 'NoclipKey', HotkeyDefaults.NoclipKey[1], 'Noclip')
-    addSlider(mvNoclip, 'NoclipSpeed', 'Walk speed while noclipping', 8, 60, 0, '', 'the server pulls you back when you are faster than about 24 studs/s for a few seconds (reason: speed)')
-    mvNoclip:AddLabel('turns off your character collision; speeds above about 24 get rubber-banded by the server. walk speed is restored when noclip is turned off', true)
+    addSlider(mvNoclip, 'NoclipSpeed', 'Walk speed while noclipping', 8, MOVE_SPEED_CAP, 0, ' studs/s',
+        'capped at the fastest speed the server accepts without pulling you back')
+    mvNoclip:AddLabel('turns off your character collision. speed is capped so the server does not rubber-band you. walk speed is restored when noclip is turned off', true)
 
     local mvPhase = Tabs.Movement:AddRightGroupbox('Phase')
     addToggleKey(addToggle(mvPhase, 'Phase', 'Phase through structures'), 'PhaseKey', HotkeyDefaults.PhaseKey[1], 'Phase')
@@ -1331,6 +1381,15 @@ do
     addSlider(mvFreecam, 'FreecamSpeed', 'Freecam speed', 5, 500, 0, ' studs/s')
     addSlider(mvFreecam, 'FreecamBoost', 'Shift boost', 1, 10, 1, 'x', 'speed multiplier while holding shift')
     mvFreecam:AddLabel('wasd move · space / e up · ctrl / q down · shift boost · hold right mouse to look. movement keys do not move your character while it is on. aimbot is paused.', true)
+    mvFreecam:AddButton({
+        Text = 'Teleport to freecam, then exit',
+        Func = function() F.freecamTp() end,
+        Tooltip = 'moves your character to where the freecam is (in guard-safe steps of about 22 studs/s, collision off on the way) and leaves freecam',
+    })
+    mvFreecam:AddLabel('Freecam teleport key'):AddKeyPicker('FreecamTpKey', {
+        Default = HotkeyDefaults.FreecamTpKey[1], Mode = 'Press', NoUI = true, Text = 'Freecam teleport',
+        Callback = function() F.freecamTp() end,
+    })
 
     -- extras
     local mvExtra = Tabs.Movement:AddLeftGroupbox('Extras')
@@ -1604,7 +1663,7 @@ do
     addSlider(rt, 'RoutePauseRadius', 'Pause when an enemy is within', 0, 500, 0, ' studs', 'only enemy players count, never your tribe or allies. farther away than this the route keeps going. 0 = never pause')
     addToggle(rt, 'RoutePauseLos', 'Only pause if they can see me', 'inside the radius, pause only while the enemy has a clear line of sight to you')
     addSlider(rt, 'RouteResume', 'Resume after clear for', 2, 30, 0, ' s')
-    addDropdown(rt, 'RouteTravel', 'Travel mode', { 'Walk' },
+    addDropdown(rt, 'RouteTravel', 'Travel mode', { 'Walk', 'Fast' },
         'Walk: path-finding at 18 studs/s, the way the speed guard was measured safe. Fast: straight line at 22 studs/s through walls with collisions off, no path-finding. a real teleport is reverted by the server, so Fast is stepped. Fast is unverified against the pull-back guard')
     addToggle(rt, 'RouteCraftMax', 'Craft max', 'queues the most the station allows (100) instead of the per-spot amount; it only crafts what the supply box and your pack can cover')
     addSlider(rt, 'RouteFleeHp', 'Retreat to safe spot below', 0, 90, 0, '% HP', '0 = off. needs a recorded Safe spot; the route waits there until you have healed, then carries on')
@@ -1614,7 +1673,7 @@ do
     local sp = Tabs.Automation:AddRightGroupbox('Route spots')
     sp:AddLabel('stand next to a crafting station or box, pick its type, press Record. spots are saved to a file and survive rejoining, so any base works', true)
     sp:AddInput('SpotName', { Default = '', Text = 'Spot name', Placeholder = 'Fabricator 1', Finished = false })
-    sp:AddDropdown('SpotKind', { Values = { 'Crafter', 'Supply box', 'Output box', 'Safe spot' }, Default = 1, Multi = false, Text = 'Spot type' })
+    sp:AddDropdown('SpotKind', { Values = { 'Crafter', 'Supply box', 'Output box', 'Safe spot', 'Farm spot' }, Default = 1, Multi = false, Text = 'Spot type' })
     sp:AddButton({ Text = 'Record spot here', Func = function() F.routeRecord() end,
         Tooltip = 'saves your position and the station or box next to you (within 12 studs)' })
     sp:AddLabel('Record spot key'):AddKeyPicker('SpotKey', {
@@ -1947,9 +2006,11 @@ local function setFly(on)
         if UIS:IsKeyDown(Enum.KeyCode.Space)      then dir += Vector3.yAxis end
         if UIS:IsKeyDown(Enum.KeyCode.LeftControl)then dir -= Vector3.yAxis end
         if dir.Magnitude > 0 then dir = dir.Unit end
-        local boost = (UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.RightShift)) and C.FlyBoost or 1
-        r.AssemblyLinearVelocity = dir * C.FlySpeed * boost
-        r.CFrame = r.CFrame + dir * C.FlySpeed * boost * dt
+        -- one movement source only (position steps; velocity stays zero) so the real speed
+        -- equals the slider value and never exceeds what the server's speed guard accepts
+        local speed = math.min(C.FlySpeed, MOVE_SPEED_CAP)
+        r.AssemblyLinearVelocity = Vector3.zero
+        r.CFrame = r.CFrame + dir * speed * math.min(dt, 0.1)
     end)
 end
 
@@ -1977,8 +2038,9 @@ local function setNoclip(on)
             end
         end
         local h = c:FindFirstChildOfClass('Humanoid')
-        if h and math.abs(h.WalkSpeed - C.NoclipSpeed) > 0.5 then
-            h.WalkSpeed = C.NoclipSpeed
+        local want = math.min(C.NoclipSpeed, MOVE_SPEED_CAP)
+        if h and math.abs(h.WalkSpeed - want) > 0.5 then
+            h.WalkSpeed = want
         end
     end)
 end
@@ -2131,7 +2193,7 @@ connect(player.CharacterAdded, function()
     if C.Phase  then phaseActive  = false end
 end)
 
-do -- feature block (locals kept out of the main chunk: Luau allows 200)
+do -- V52 feature block (locals kept out of the main chunk: Luau allows 200)
 --==================================================================
 --  V52 FEATURES: client helpers, movement extras, automation
 --  Every remote used here comes from Shared.Net's schema (checked in the scan notes):
@@ -3315,7 +3377,7 @@ end
             if ignorePause then return false end
             return pauseReason() or F.routeFleeing or F.surviving
         end
-        if false then   -- stepped 'Fast' travel is not part of the release
+        if C.RouteTravel == 'Fast' then
             -- stepped straight line (22 studs/s, collisions off) through the shared freecam-teleport stepper
             local params = RaycastParams.new()
             params.FilterType = Enum.RaycastFilterType.Exclude
@@ -4608,7 +4670,7 @@ F.featuresTeardown = function()
     if C.FpsCapOn then C.FpsCapOn = false; pcall(applyFpsCap) end
 end
 F.feat = feat
-end -- feature block
+end -- V52 feature block
 
 --==================================================================
 --  GRAPHICS INI  (ARK-style tweaks — foliage, fog, shadows, water)
@@ -4965,6 +5027,10 @@ end
 local CreatureHeadFrac  = Vector3.new(0, 0.30, -0.35)
 local CreatureChestFrac = Vector3.new(0, 0.12, -0.10)
 local CreatureRootFrac  = Vector3.new(0, -0.25, 0)
+-- approximations on the creature's hitbox box (front is -Z): lower body, bottom edge, front paws
+local CreatureLegsFrac  = Vector3.new(0, -0.38, -0.05)
+local CreatureFeetFrac  = Vector3.new(0, -0.48, -0.10)
+local CreatureHandsFrac = Vector3.new(0, -0.40, -0.38)
 
 local function hitboxOf(vis)
     if vis:IsA('BasePart') then return vis end
@@ -4987,6 +5053,19 @@ local function crosshairDot(camera, point)
     return camera.CFrame.LookVector:Dot(delta / m)
 end
 
+-- the limb (of a left / right pair) closest to the crosshair
+local function limbPart(vis, camera, names)
+    local best, bestDot
+    for _, n in ipairs(names) do
+        local p = vis:FindFirstChild(n)
+        if p and p:IsA('BasePart') then
+            local dot = crosshairDot(camera, p.Position)
+            if not bestDot or dot > bestDot then best, bestDot = p, dot end
+        end
+    end
+    return best
+end
+
 -- returns the aim point and the part used to measure the target's motion
 local function aimSample(o, d, camera)
     local vis = (d and d.visual) or o
@@ -5002,6 +5081,9 @@ local function aimSample(o, d, camera)
         if choice == 'Head'  then return at(CreatureHeadFrac),  hb end
         if choice == 'Chest' then return at(CreatureChestFrac), hb end
         if choice == 'Root'  then return at(CreatureRootFrac),  hb end
+        if choice == 'Legs'  then return at(CreatureLegsFrac),  hb end
+        if choice == 'Feet / boots' then return at(CreatureFeetFrac), hb end
+        if choice == 'Hands' then return at(CreatureHandsFrac), hb end
         if choice == 'Closest to crosshair' then
             local best, bestDot
             for _, f in ipairs({ CreatureHeadFrac, CreatureChestFrac, CreatureRootFrac }) do
@@ -5021,6 +5103,12 @@ local function aimSample(o, d, camera)
         part = firstPart(vis, { 'UpperTorso', 'Torso' })
     elseif choice == 'Root' then
         part = firstPart(vis, { 'HumanoidRootPart', 'LowerTorso' })
+    elseif choice == 'Legs' then
+        part = limbPart(vis, camera, { 'LeftUpperLeg', 'RightUpperLeg', 'LeftLowerLeg', 'RightLowerLeg', 'Left Leg', 'Right Leg' })
+    elseif choice == 'Feet / boots' then
+        part = limbPart(vis, camera, { 'LeftFoot', 'RightFoot', 'Left Leg', 'Right Leg' })
+    elseif choice == 'Hands' then
+        part = limbPart(vis, camera, { 'LeftHand', 'RightHand', 'Left Arm', 'Right Arm' })
     elseif choice == 'Body center' then
         local root = firstPart(vis, { 'HumanoidRootPart', 'UpperTorso', 'Torso' })
         if vis:IsA('Model') then
@@ -5064,11 +5152,64 @@ local function targetVelocity(d, part)
     return d.vel
 end
 
+-- Counter for targets that sway or jitter their body on purpose (anti-aim): a least-squares line through the last ~0.9 s of the target's
+-- positions is its real course; when the samples scatter around that line, the shot goes at the line (plus the usual lead) instead
+-- of at wherever the body happens to be this frame. Shots are origin + direction only, the server resolves the hit against the
+-- target's server position, so aiming at the centre of the sway is the best a client can do. Unverified against a real anti-aim user.
+F.aaCfg = { window = 0.9, minRms = 0.12, maxRms = 3 }
+function F.counterAntiAim(d, point, part)
+    local now = os.clock()
+    local h = d.aaHist
+    if not h then h = {}; d.aaHist = h end
+    local last = h[#h]
+    if not last or now - last.t >= 0.04 then
+        h[#h + 1] = { t = now, p = part.Position }
+        if #h > 48 then table.remove(h, 1) end
+    end
+    while #h > 2 and now - h[1].t > F.aaCfg.window do table.remove(h, 1) end
+    local n = #h
+    if n < 8 then return nil end
+    local t0 = h[1].t
+    local st, stt = 0, 0
+    local sp, stp = Vector3.zero, Vector3.zero
+    for _, smp in ipairs(h) do
+        local t = smp.t - t0
+        st += t; stt += t * t
+        sp += smp.p; stp += smp.p * t
+    end
+    local den = n * stt - st * st
+    if den < 1e-6 then return nil end
+    local slope = (stp * n - sp * st) / den
+    local icpt = (sp - slope * st) / n
+    local ss = 0
+    for _, smp in ipairs(h) do
+        local r = smp.p - (icpt + slope * (smp.t - t0))
+        ss += r.X * r.X + r.Y * r.Y + r.Z * r.Z
+    end
+    local rms = math.sqrt(ss / n)
+    d.aaRms = rms
+    if rms < F.aaCfg.minRms or rms > F.aaCfg.maxRms then return nil end
+    local lead = C.AimPrediction and (C.AimLeadMs / 1000) or 0
+    if slope.Magnitude * lead > 40 then lead = 40 / slope.Magnitude end
+    D.aaCounter = (D.aaCounter or 0) + 1
+    return icpt + slope * (now + lead - t0) + (point - part.Position)
+end
+
 local function predictedPoint(d, point, motionPart)
+    if C.AimCounterAA and motionPart and (d.kind == 'player' or d.kind == 'npc') then
+        local cp = F.counterAntiAim(d, point, motionPart)
+        if cp then return cp end
+    end
     if not C.AimPrediction or not motionPart then return point end
     local v = targetVelocity(d, motionPart)
     if v.Magnitude < 1 then return point end
-    local lead = v * (C.AimLeadMs / 1000)
+    local leadS = C.AimLeadMs / 1000
+    if F.projSpeed then   -- projectile weapon held: lead = flight time of the arrow/bullet + a small latency allowance
+        local cam = workspace.CurrentCamera
+        local sp = (F.projSpeedNow and F.projSpeedNow()) or F.projSpeed
+        if cam and sp and sp > 1 then leadS = (point - cam.CFrame.Position).Magnitude / sp + 0.05 end
+    end
+    local lead = v * leadS
     if lead.Magnitude > 40 then lead = lead.Unit * 40 end   -- don't over-lead teleporting targets
     return point + lead
 end
@@ -5094,6 +5235,7 @@ local function targetAllowed(o, d)
             return false
         end
         if typeof(d.level) == 'number' and d.level < C.AimMinLevel then return false end
+        if typeof(d.hp) == 'number' and d.hp <= 0 then return false end   -- corpses are not targets
         if C.AimSleepersOnly and not isSleeper(o) then return false end
     elseif d.kind == 'player' or d.kind == 'npc' then
         if not C.AimPlayers then return false end
@@ -5117,20 +5259,40 @@ local function visibleTarget(camera, o, visual, pos)
     return workspace:Raycast(camera.CFrame.Position, pos - camera.CFrame.Position, params) == nil
 end
 
+-- when the chosen part is behind cover, another part of the same player that is in the open is used instead
+F.altParts = { { 'UpperTorso', 'Torso' }, { 'Head' }, { 'HumanoidRootPart', 'LowerTorso' } }
+function F.visiblePoint(camera, o, d, point)
+    if visibleTarget(camera, o, d.visual, point) then return point end
+    if d.kind == 'player' or d.kind == 'npc' then
+        local vis = d.visual or o
+        for _, names in ipairs(F.altParts) do
+            local part = firstPart(vis, names)
+            if part then
+                local p = predictedPoint(d, part.Position, part)
+                if visibleTarget(camera, o, d.visual, p) then return p end
+            end
+        end
+    end
+    return nil
+end
+
 -- Target choice (the expensive part: every tracked entry is sampled, scored and
 -- optionally ray-checked) runs at 20 Hz.  The aim point of the chosen target is
 -- re-sampled on every call, so Lock / Silent still follow it smoothly.
 local SELECT_INTERVAL = 0.05
 local aimCache = { selAt = -1, pointAt = -1, target = nil, point = nil }
 
-local function scanTargets(camera, now)
+-- fovDeg / maxDist default to the aimbot's; passive = do not touch the aimbot's stickiness memory (triggerbot)
+local function scanTargets(camera, now, fovDeg, maxDist, passive, forceVisible)
+    fovDeg  = fovDeg  or C.AimFov
+    maxDist = maxDist or C.AimMaxDistance
     local origin   = camera.CFrame.Position
     local look     = camera.CFrame.LookVector
-    local fovLimit = math.cos(math.rad(math.clamp(C.AimFov, 1, 89)))
+    local fovLimit = math.cos(math.rad(math.clamp(fovDeg, 0.5, 89)))
     local best, bestScore, bestPoint
     -- cheap pivot pre-filter (distance and a widened cone) before any per-part sampling
-    local fovWide = math.cos(math.rad(math.min(89, C.AimFov + 25)))
-    local maxPre  = C.AimMaxDistance + 40
+    local fovWide = math.cos(math.rad(math.min(89, fovDeg + 25)))
+    local maxPre  = maxDist + 40
     for o, d in pairs(tracked) do
         local k = d.kind
         local near = false
@@ -5145,7 +5307,7 @@ local function scanTargets(camera, now)
                 point = predictedPoint(d, point, motion)
                 local delta = point - origin
                 local dist  = delta.Magnitude
-                if dist <= C.AimMaxDistance and dist > 1 then
+                if dist <= maxDist and dist > 1 then
                     local dot = look:Dot(delta / dist)
                     if dot >= fovLimit then
                         local score
@@ -5160,19 +5322,20 @@ local function scanTargets(camera, now)
                         else -- Balanced: the V48 formula
                             score = (1 - dot) * 2000 + dist * 0.4
                         end
-                        if o == lastAimTarget and now - lastAimTick < C.AimStickiness then
+                        if not passive and o == lastAimTarget and now - lastAimTick < C.AimStickiness then
                             score = score * 0.5
                         end
-                        if (not bestScore or score < bestScore)
-                           and (not C.AimVisibleOnly or visibleTarget(camera, o, d.visual, point)) then
-                            best, bestScore, bestPoint = o, score, point
+                        if not bestScore or score < bestScore then
+                            local usePoint = point
+                            if C.AimVisibleOnly or forceVisible then usePoint = F.visiblePoint(camera, o, d, point) end
+                            if usePoint then best, bestScore, bestPoint = o, score, usePoint end
                         end
                     end
                 end
             end
         end
     end
-    if best then lastAimTarget, lastAimTick = best, now end
+    if best and not passive then lastAimTarget, lastAimTick = best, now end
     return best, bestPoint
 end
 
@@ -5194,6 +5357,69 @@ local function bestTarget()
     end
     aimCache.pointAt, aimCache.target, aimCache.point = now, t, point
     return t, point
+end
+
+-- TRIGGERBOT: its own cone, range and delay; clicks through the executor's mouse functions
+do
+    local mPress, mRelease
+    pcall(function() mPress = mouse1press; mRelease = mouse1release end)
+    local firstSeen, pressed, pressAt, nextAt = nil, false, 0, 0
+    local function release()
+        if pressed then pcall(mRelease); pressed = false end
+    end
+    local function menuOpen()
+        if Library.Toggled then return true end
+        local open = false
+        pcall(function() open = InventoryUI and InventoryUI.isOpen and InventoryUI.isOpen() end)
+        return open
+    end
+    connect(RunService.Heartbeat, function()
+        if not running then return end
+        local focused = true
+        pcall(function() focused = isrbxactive() end)   -- never click while Roblox is in the background
+        local active = C.TriggerBot and mPress and focused and not C.Freecam and not isTyping() and not menuOpen()
+            and (D.weaponClass ~= 'Bow' or C.TriggerBow)   -- bows fire on release: only the draw-and-release mode below may run
+        local camera = workspace.CurrentCamera
+        if not active or not camera then
+            firstSeen = nil
+            release()
+            return
+        end
+        local now = os.clock()
+        local target = scanTargets(camera, now, C.TriggerFov, C.TriggerRange, true, C.TriggerWallCheck)
+        if not target then
+            firstSeen = nil
+            if pressed and D.weaponClass == 'Bow' and now - pressAt < 1.5 then return end   -- keep the draw briefly
+            release()
+            return
+        end
+        firstSeen = firstSeen or now
+        D.triggerTarget = target.Name
+        if now - firstSeen < C.TriggerDelay / 1000 then return end
+        if D.weaponClass == 'Bow' then
+            -- draw, then release at full draw while the target is still in the cone and visible
+            if not pressed then
+                if now >= nextAt then
+                    pcall(mPress); pressed, pressAt = true, now
+                    D.triggerBowDraws = (D.triggerBowDraws or 0) + 1
+                end
+            elseif now - pressAt >= (F.bowFullDraw or 0.6) + 0.12 then
+                release()
+                nextAt = now + math.max(C.TriggerInterval / 1000, 0.6)
+                D.triggerClicks = (D.triggerClicks or 0) + 1
+            end
+            return
+        end
+        if pressed then
+            if now - pressAt >= 0.045 then release() end
+        elseif now >= nextAt then
+            pcall(mPress)
+            pressed, pressAt = true, now
+            nextAt = now + C.TriggerInterval / 1000
+            D.triggerClicks = (D.triggerClicks or 0) + 1
+        end
+    end)
+    F.triggerRelease = release
 end
 
 local restoreToken = 0
@@ -5260,7 +5486,9 @@ local function fireAim()
     if C.Freecam then return end
     local _, p = bestTarget()
     if not p then return end
-    if C.AimMode == 'Silent' then silentYaw(p)
+    if C.AimMode == 'Silent' then
+        -- the hook redirects the shot itself; only fall back to turning the body when it is unavailable
+        if not D.hookInstalled then silentYaw(p) end
     elseif C.AimMode == 'Snap' then snapTo(p) end
 end
 
@@ -5290,7 +5518,12 @@ end)
 local uisMouseDown = UIS.IsMouseButtonPressed
 local function isShooting()
     if D.dbgForce then return true end   -- live-test switch, never set by the script itself
-    return uisMouseDown(UIS, Enum.UserInputType.MouseButton1)
+    local now = os.clock()
+    if uisMouseDown(UIS, Enum.UserInputType.MouseButton1) then F.mb1Seen = now; return true end
+    -- bows and thrown items fire on button RELEASE, and the game may handle the release before
+    -- our own InputEnded does: so "pressed within the last 0.3 s" is judged from the last time
+    -- this check saw the button down (it runs on every aim query), not only from the event
+    return now - math.max(F.mb1Up or -10, F.mb1Seen or -10) < 0.3
 end
 
 -- bestTarget may raycast (visible-only); keep that from re-entering the hook
@@ -5335,6 +5568,8 @@ local function tryRedirect(self, method, args)
         local _, point = hookTarget()
         if not point then return false end
         args[2] = (point - origin).Unit * dirMag
+        D.redirects = (D.redirects or 0) + 1
+        D.redirectAt = os.clock()
         return true
     end
 
@@ -5761,6 +5996,17 @@ local function renderFrame()
     else
         fovRing.Visible = false
     end
+    if C.TriggerBot and C.ShowTriggerFov then
+        local half = math.rad(camera.FieldOfView) / 2
+        local px = math.clamp(
+            2 * math.tan(math.rad(math.clamp(C.TriggerFov, 0.5, 89))) * (camera.ViewportSize.Y / 2) / math.tan(half),
+            6, 4000
+        )
+        trigRing.Size = UDim2.fromOffset(px, px)
+        trigRing.Visible = true
+    else
+        trigRing.Visible = false
+    end
 
     D.demoDrawn = 0; table.clear(D.rejected)
     frameId += 1
@@ -6039,6 +6285,9 @@ connect(UIS.InputBegan, function(input, processed)
     if input.UserInputType == Enum.UserInputType.MouseButton1 and C.Aim and C.AimMode ~= 'Lock' then
         fireAim()
     end
+end)
+connect(UIS.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then F.mb1Up = os.clock() end
 end)
 
 --==================================================================
@@ -6452,6 +6701,8 @@ end)()
     Defaults.WaterScanRadius = 250
     Defaults.SurviveReturn = true
     C.AutoFindWater, C.WaterScanRadius, C.SurviveReturn = false, 250, true
+    Defaults.AutoFindFood = false
+    C.AutoFindFood = false
 
     local function me2()
         local char = player.Character
@@ -6718,6 +6969,113 @@ end)()
         return true
     end
 
+    ----------------------------------------------------------------
+    -- food: berry bushes (the only hand-harvestable food node type in F.resGroups) -> Harvest -> eat what the game marks as food.
+    -- UNVERIFIED live: no bush within reach of the sealed base was available when this was written.
+    local IC2, ItemDefs2
+    pcall(function() IC2 = require(RS.BadWave.Client.InventoryUI) end)
+    pcall(function() ItemDefs2 = require(RS.BadWave.Shared.ItemDefs) end)
+    local function foodSlots()
+        local out = {}
+        local s = IC2 and IC2.snapshot and IC2.snapshot()
+        if s and type(s.c) == 'table' then
+            for _, cont in ipairs({ 'inv', 'hotbar' }) do
+                for slot, e in pairs(s.c[cont] or {}) do
+                    local d = type(e) == 'table' and ItemDefs2 and ItemDefs2.get and ItemDefs2.get(e.i)
+                    if d and type(d.food) == 'table' then out[#out + 1] = { cont = cont, slot = slot } end
+                end
+            end
+        end
+        return out
+    end
+    local function eatUntilFull(gen)
+        local ate = 0
+        for _ = 1, 30 do
+            if gen ~= tripGen then break end
+            local f = pct('Food', 'MaxFood') or 100
+            if f >= 90 then break end
+            local slots = foodSlots()
+            if #slots == 0 then break end
+            F.fire('UseItem', slots[1].cont, slots[1].slot)
+            ate += 1
+            task.wait(0.9)
+        end
+        return ate
+    end
+
+    function F.findFoodNow(manual)
+        if F.surviving then return false end
+        local _, hum, root = me2()
+        if not usable() then setStatus('cannot start: dead, seated or riding') return false end
+        tripGen += 1
+        local gen = tripGen
+        F.surviving = 'looking for food'
+        F.cancelWalk()
+        local origin = root.Position
+        task.spawn(function()
+            local ok, err = pcall(function()
+                local before = pct('Food', 'MaxFood') or 0
+                if #foodSlots() > 0 then
+                    local n = eatUntilFull(gen)
+                    setStatus(('ate %d from the pack: %d%% -> %d%%'):format(n, before, pct('Food', 'MaxFood') or 0))
+                    return
+                end
+                setStatus('looking for berry bushes')
+                local nodes = {}
+                for model, ty in pairs(F.resNodes or {}) do
+                    if ty == 'Bush' and model.Parent and model:GetAttribute('Alive') ~= false then
+                        local okp, pv = pcall(function() return model:GetPivot().Position end)
+                        if okp then
+                            local d = (pv - root.Position).Magnitude
+                            if d <= C.WaterScanRadius then nodes[#nodes + 1] = { m = model, p = pv, d = d, id = model:GetAttribute('NodeId') } end
+                        end
+                    end
+                end
+                table.sort(nodes, function(a, b) return a.d < b.d end)
+                if #nodes == 0 then
+                    setStatus('no berry bush within ' .. C.WaterScanRadius .. ' studs (only nearby nodes are loaded)')
+                    lastFail.food = os.clock()
+                    if manual then F.notify('find food: no berry bush in range', 5) end
+                    return
+                end
+                local gotFood = false
+                for i = 1, math.min(4, #nodes) do
+                    if gen ~= tripGen then return end
+                    local n = nodes[i]
+                    setStatus(('walking to a berry bush %d studs away (%d/%d)'):format(n.d, i, math.min(4, #nodes)))
+                    local arrived = walkTo(gen, Vector3.new(n.p.X, n.p.Y, n.p.Z), 4)
+                    local _, _, r2 = me2()
+                    if arrived and r2 and (n.p - r2.Position).Magnitude <= 14 and type(n.id) == 'number' then
+                        for hit = 1, 14 do
+                            if gen ~= tripGen or not n.m.Parent or n.m:GetAttribute('Alive') == false then break end
+                            setStatus(('picking berries, hit %d'):format(hit))
+                            F.fire('Harvest', n.id, false)
+                            task.wait(0.5)
+                            if #foodSlots() > 0 and hit >= 2 then break end
+                        end
+                        if #foodSlots() > 0 then gotFood = true break end
+                    end
+                end
+                if gotFood then
+                    local ate = eatUntilFull(gen)
+                    D.foodTrips = (D.foodTrips or 0) + 1
+                    setStatus(('picked and ate %d: %d%% -> %d%%'):format(ate, before, pct('Food', 'MaxFood') or 0))
+                else
+                    lastFail.food = os.clock()
+                    setStatus('no food found at the bushes')
+                end
+                if C.SurviveReturn and gen == tripGen and usable() then
+                    setStatus('walking back')
+                    walkTo(gen, origin, 4)
+                end
+            end)
+            if not ok then log('ERROR', 'find food: ' .. tostring(err)); setStatus('error: ' .. tostring(err):sub(1, 80)) end
+            F.cancelWalk()
+            if tripGen == gen then F.surviving = nil end
+        end)
+        return true
+    end
+
     function F.surviveCancel()
         tripGen += 1
         F.surviving = nil
@@ -6737,6 +7095,9 @@ end)()
     Options.WaterScanRadius:OnChanged(function() C.WaterScanRadius = math.floor(Options.WaterScanRadius.Value + 0.5) end)
     addToggle(sb, 'SurviveReturn', 'Walk back afterwards', 'returns to where the trip started')
     sb:AddButton({ Text = 'Find water now', Func = function() F.findWaterNow(true) end, Tooltip = 'one trip right now, whatever your thirst is' })
+    addToggle(sb, 'AutoFindFood', 'Auto find food', 'unverified: when food drops below the "Eat below" level and the pack has none, picks berries from the nearest bush and eats them',
+        function() if not C.AutoFindFood then F.surviveCancel(); setStatus('off') end end)
+    sb:AddButton({ Text = 'Find food now', Func = function() F.findFoodNow(true) end, Tooltip = 'eats from the pack, or picks berries from the nearest bush, then walks back' })
     sb:AddButton({ Text = 'Stop trip', Func = function() F.surviveCancel(); setStatus('stopped') end })
 
     task.spawn(function()
@@ -6746,6 +7107,12 @@ end)()
                 local w = pct('Water', 'MaxWater')
                 if w and w < C.DrinkBelow and os.clock() - (lastFail.water or -999) > 45 then
                     F.findWaterNow(false)
+                end
+            end
+            if C.AutoFindFood and not F.surviving and not F.rejoinBusy and usable() then
+                local f = pct('Food', 'MaxFood')
+                if f and f < C.EatBelow and os.clock() - (lastFail.food or -999) > 60 then
+                    F.findFoodNow(false)
                 end
             end
         end
@@ -7316,6 +7683,409 @@ end)()
 end)()
 
 --==================================================================
+--  ANTI-AIM (subtle sway). UNVERIFIED against a real shooter: shots in this game are origin + direction (FireGun / Fire) and the
+--  server resolves the hit against the server-side body, so the only lever a client has is where its replicated body is. This moves
+--  the replicated body a little each network tick and puts it back before the frame is drawn and before physics runs, so your own
+--  screen and movement are not touched. The sway is slow on purpose: its extra speed is capped far below what the server's speed
+--  guard tolerates, and it switches itself off after two MovePull corrections.
+--==================================================================
+;(function()
+    local RunService = game:GetService('RunService')
+    Defaults.AntiAim = false
+    Defaults.AntiAimStrength = 35
+    C.AntiAim, C.AntiAimStrength = false, 35
+    local AA_BIND = 'MNGOAntiAimRestore'
+    local MAX_EXTRA_SPEED = 5      -- studs/s the sway adds at its fastest (the guard pulled back sustained 27+ studs/s)
+    local MAX_OFFSET = 1.5         -- studs, hard cap whatever the slider says
+    local base, hrpRef = nil, nil
+    local t0 = os.clock()
+    local pulls = {}
+    local statusLabel
+    local function status(t)
+        F.antiAimText = t
+        if statusLabel then pcall(function() statusLabel:SetText('status: ' .. t) end) end
+    end
+
+    local function amplitude() return math.min(MAX_OFFSET, 0.15 + (C.AntiAimStrength / 100) * 1.35) end
+
+    local function allowed(hum, root)
+        if not (hum and root) or hum.Health <= 0 or hum.Sit or hum.SeatPart ~= nil then return false end
+        if C.Fly or C.Noclip or C.Freecam or C.Dash then return false end
+        if player:GetAttribute('RidingId') ~= nil or player:GetAttribute('Dead') == true or player:GetAttribute('Swimming') == true then return false end
+        if F.surviving or F.fcTp then return false end
+        local st = hum:GetState()
+        if st == Enum.HumanoidStateType.Swimming or st == Enum.HumanoidStateType.Climbing or st == Enum.HumanoidStateType.Dead
+            or st == Enum.HumanoidStateType.Seated then return false end
+        return true
+    end
+
+    -- after the physics step: put the replicated body slightly off the real one
+    local function apply()
+        if not (running and C.AntiAim) then return end
+        local char = player.Character
+        local hum = char and char:FindFirstChildOfClass('Humanoid')
+        local root = char and char:FindFirstChild('HumanoidRootPart')
+        if not allowed(hum, root) then return end
+        local a = amplitude()
+        local period = math.max(0.9, 2 * math.pi * a / MAX_EXTRA_SPEED)
+        local w = 2 * math.pi / period
+        local t = os.clock() - t0
+        local cf = root.CFrame
+        local right, look = cf.RightVector, cf.LookVector
+        right = Vector3.new(right.X, 0, right.Z)
+        look = Vector3.new(look.X, 0, look.Z)
+        if right.Magnitude < 0.01 or look.Magnitude < 0.01 then return end
+        -- two incommensurate sines so the pattern does not repeat, forward part is smaller
+        local off = right.Unit * (a * math.sin(w * t)) + look.Unit * (0.4 * a * math.sin(1.7 * w * t + 1.3))
+        if off.Magnitude > MAX_OFFSET then off = off.Unit * MAX_OFFSET end
+        -- never into a wall or the ground
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.FilterDescendantsInstances = { char }
+        if workspace:Raycast(cf.Position, off + off.Unit * 1.2, rp) then return end
+        base, hrpRef = cf, root
+        root.CFrame = cf + off
+    end
+
+    -- before the next frame is rendered (and before the camera and the physics step): put the body back
+    local function restore()
+        if base and hrpRef and hrpRef.Parent then
+            hrpRef.CFrame = base
+        end
+        base, hrpRef = nil, nil
+    end
+
+    pcall(function() RunService:UnbindFromRenderStep(AA_BIND) end)
+    RunService:BindToRenderStep(AA_BIND, Enum.RenderPriority.First.Value, restore)
+    connect(RunService.Heartbeat, apply)
+
+    -- two server corrections in 8 s: it does not like this, so stop
+    pcall(function()
+        connect(Net.serverEvent('MovePull').OnClientEvent, function()
+            if not C.AntiAim then return end
+            local now = os.clock()
+            pulls[#pulls + 1] = now
+            while #pulls > 0 and now - pulls[1] > 8 do table.remove(pulls, 1) end
+            if #pulls >= 2 then
+                C.AntiAim = false
+                pcall(function() if Toggles.AntiAim then Toggles.AntiAim:SetValue(false) end end)
+                F.notify('anti-aim switched off: the server corrected your position twice', 8)
+                status('off: the server corrected your position')
+            end
+        end)
+    end)
+
+    function F.antiAimTeardown()
+        C.AntiAim = false
+        pcall(restore)
+        pcall(function() RunService:UnbindFromRenderStep(AA_BIND) end)
+    end
+
+    local ab = Tabs.Combat:AddRightGroupbox('Anti-aim (subtle)')
+    ab:AddLabel('sways your replicated body a little so other players\' aimbots and silent aim land less often. your own view is not moved. unverified against a real shooter', true)
+    statusLabel = ab:AddLabel('status: off', true)
+    addToggle(ab, 'AntiAim', 'Anti-aim sway', 'unverified. switches itself off if the server corrects your position twice in 8 seconds',
+        function() status(C.AntiAim and 'on' or 'off'); if not C.AntiAim then pcall(restore) end end)
+    ab:AddSlider('AntiAimStrength', { Text = 'Strength', Default = Defaults.AntiAimStrength, Min = 0, Max = 100, Rounding = 0, Suffix = '%',
+        Tooltip = '0 = about 0.15 studs of sway, 100 = about 1.5 studs. higher means more visible to other players' })
+    Options.AntiAimStrength:OnChanged(function() C.AntiAimStrength = math.floor(Options.AntiAimStrength.Value + 0.5) end)
+end)()
+
+--==================================================================
+--  AUTO HEALING TONIC
+--  Uses the game's own UseItem remote (no simulated input).  Healing Tonic is
+--  item.medical_brew: Balance.Dishes.MedicalBrew = Heal 40 over 4 s, UseLockSeconds 1.
+--  Fires when health drops by at least HealMinHit in one step and is below
+--  HealBelow percent, then waits HealCooldown seconds so one hit never burns two.
+--==================================================================
+;(function()
+    local TONIC = 'item.medical_brew'
+    Defaults.AutoHeal, Defaults.HealBelow, Defaults.HealMinHit, Defaults.HealCooldown = false, 85, 6, 4.5
+    C.AutoHeal, C.HealBelow, C.HealMinHit, C.HealCooldown = false, 85, 6, 4.5
+    local lastHp, lastUse, lastWarn = nil, -999, -999
+    local status
+
+    local function tonicSlot()
+        local ok, snap = pcall(InventoryUI.snapshot)
+        if not ok or type(snap) ~= 'table' or type(snap.c) ~= 'table' then return nil end
+        for _, cont in ipairs({ 'hotbar', 'inv' }) do
+            for slot, e in pairs(snap.c[cont] or {}) do
+                if type(e) == 'table' and e.i == TONIC and (tonumber(e.q) or 1) > 0 then return cont, slot, e.q end
+            end
+        end
+    end
+
+    function F.healNow(why)
+        local cont, slot = tonicSlot()
+        if not cont then
+            D.healNoTonic = (D.healNoTonic or 0) + 1
+            if os.clock() - lastWarn > 20 then lastWarn = os.clock(); notify('auto heal: no Healing Tonic in your pack', 4) end
+            return false
+        end
+        lastUse = os.clock()
+        F.fire('UseItem', cont, slot)
+        D.heals = (D.heals or 0) + 1
+        D.healLast = why or 'manual'
+        return true
+    end
+
+    task.spawn(function()
+        while running do
+            task.wait(0.1)
+            local char = player.Character
+            local hum = char and char:FindFirstChildOfClass('Humanoid')
+            if not hum or hum.Health <= 0 or hum.MaxHealth <= 0 then
+                lastHp = nil
+            else
+                local hp = hum.Health
+                if C.AutoHeal and lastHp and not F.surviving then
+                    local drop = lastHp - hp
+                    local pctNow = hp / hum.MaxHealth * 100
+                    if drop >= C.HealMinHit and pctNow < C.HealBelow and os.clock() - lastUse >= C.HealCooldown then
+                        pcall(F.healNow, ('hit %.0f, hp %.0f%%'):format(drop, pctNow))
+                    end
+                end
+                lastHp = hp
+            end
+        end
+    end)
+
+    local box = Tabs.Automation:AddRightGroupbox('Auto heal')
+    box:AddLabel('uses one Healing Tonic (item.medical_brew) from your pack through the game\'s UseItem remote when you take a hit. no mouse or keyboard input.', true)
+    addToggle(box, 'AutoHeal', 'Auto healing tonic', 'off by default. needs a Healing Tonic in the hotbar or pack')
+    box:AddSlider('HealBelow', { Text = 'Only below health', Default = Defaults.HealBelow, Min = 10, Max = 100, Rounding = 0, Suffix = '%',
+        Tooltip = '100 = pop one on every hit that is big enough' })
+    Options.HealBelow:OnChanged(function() C.HealBelow = math.floor(Options.HealBelow.Value + 0.5) end)
+    box:AddSlider('HealMinHit', { Text = 'Minimum hit', Default = Defaults.HealMinHit, Min = 1, Max = 60, Rounding = 0, Suffix = ' hp',
+        Tooltip = 'health lost in one step before a tonic is used' })
+    Options.HealMinHit:OnChanged(function() C.HealMinHit = math.floor(Options.HealMinHit.Value + 0.5) end)
+    box:AddSlider('HealCooldown', { Text = 'Cooldown', Default = Defaults.HealCooldown, Min = 1, Max = 15, Rounding = 1, Suffix = ' s',
+        Tooltip = 'a tonic heals 40 over 4 s, so the default waits 4.5 s before the next one' })
+    Options.HealCooldown:OnChanged(function() C.HealCooldown = Options.HealCooldown.Value end)
+    box:AddButton({ Text = 'Use one now', Func = function() F.healNow('manual') end })
+end)()
+
+--==================================================================
+--  WEAPON PROFILES + NO RECOIL
+--  The held weapon is read from the hotbar (InventoryUI.snapshot().active) and
+--  classified from RangedDefs.get(id).  Each class remembers its own aim FOV,
+--  max distance, target part, lead time and smoothing; they are applied to the
+--  normal aim sliders when you switch weapon, and edits to those sliders are
+--  saved back into the class you are holding.  Starting values are NOT calibrated.
+--  No recoil: CameraController.recoil(pitch, yaw) is the only recoil path
+--  (client side camera kick), so it is scaled here.  Spread is rolled by the
+--  server from a seed, so it cannot be removed from the client.
+--==================================================================
+;(function()
+    local BW = game:GetService('ReplicatedStorage'):FindFirstChild('BadWave')
+    local function req(path)
+        local node = BW
+        for _, name in ipairs(path) do node = node and node:FindFirstChild(name) end
+        if not node then return nil end
+        local ok, mod = pcall(require, node)
+        return ok and mod or nil
+    end
+    local InventoryUI = req({ 'Client', 'InventoryUI' })
+    local RangedDefs  = req({ 'Shared', 'RangedDefs' })
+    local CameraCtl   = req({ 'Client', 'CameraController' })
+
+    local CLASSES = { 'Scoped sniper', 'Shotgun', 'Hitscan gun', 'Projectile gun', 'Bow', 'Thrown', 'Other / melee' }
+    -- starting values per class (uncalibrated); Other keeps whatever the main sliders say
+    local PROFILE = {
+        ['Scoped sniper'] = { AimFov = 12, AimMaxDistance = 1200, AimPart = 'Head', AimLeadMs = 80,  AimSmooth = 35 },
+        ['Shotgun']       = { AimFov = 40, AimMaxDistance = 150,  AimPart = 'Chest', AimLeadMs = 0,   AimSmooth = 35 },
+        ['Hitscan gun']   = { AimFov = 30, AimMaxDistance = 500,  AimPart = 'Head', AimLeadMs = 40,  AimSmooth = 35 },
+        ['Projectile gun']= { AimFov = 35, AimMaxDistance = 400,  AimPart = 'Chest', AimLeadMs = 120, AimSmooth = 35 },
+        ['Bow']           = { AimFov = 25, AimMaxDistance = 350,  AimPart = 'Chest', AimLeadMs = 150, AimSmooth = 35 },
+        ['Thrown']        = { AimFov = 40, AimMaxDistance = 120,  AimPart = 'Chest', AimLeadMs = 100, AimSmooth = 35 },
+    }
+    local KEYS = { 'AimFov', 'AimMaxDistance', 'AimPart', 'AimLeadMs', 'AimSmooth' }
+    local current, currentId, applying = nil, nil, false
+    PROFILE['Other / melee'] = { AimFov = C.AimFov, AimMaxDistance = C.AimMaxDistance, AimPart = C.AimPart, AimLeadMs = C.AimLeadMs, AimSmooth = C.AimSmooth }
+
+    local function classify(id)
+        if not id then return nil end
+        local def = RangedDefs and RangedDefs.get and select(2, pcall(RangedDefs.get, id))
+        if type(def) ~= 'table' then return 'Other / melee' end
+        if def.kind == 'gun' then
+            if def.scope == true and def.hitscan == true then return 'Scoped sniper' end
+            if (def.pellets or 1) > 1 then return 'Shotgun' end
+            return def.hitscan == true and 'Hitscan gun' or 'Projectile gun'
+        elseif def.kind == 'fire' then return 'Bow'
+        elseif def.kind == 'throw' then return 'Thrown' end
+        return 'Other / melee'
+    end
+
+    local function heldId()
+        if not InventoryUI then return nil end
+        local ok, snap = pcall(InventoryUI.snapshot)
+        if not ok or type(snap) ~= 'table' or type(snap.active) ~= 'number' then return nil end
+        local hb = snap.c and snap.c.hotbar
+        local e = hb and hb[snap.active]
+        return e and e.i or nil
+    end
+
+    local function apply(class)
+        local prof = PROFILE[class]
+        if not prof then return end
+        applying = true
+        for _, key in ipairs(KEYS) do
+            local opt = Options[key]
+            if opt and prof[key] ~= nil then pcall(function() opt:SetValue(prof[key]) end) end
+        end
+        applying = false
+    end
+
+    for _, key in ipairs(KEYS) do   -- sliders edited by hand are saved into the held class
+        local opt = Options[key]
+        if opt then
+            opt:OnChanged(function()
+                -- OnChanged keeps ONE callback per option, so this replaces the one addSlider/addDropdown set:
+                -- it has to write C[key] itself or the slider stops reaching the aimbot
+                local v = opt.Value
+                if type(v) == 'number' then v = math.floor(v + 0.5) end
+                C[key] = v
+                if applying or not C.WeaponProfiles then return end
+                PROFILE[current or 'Other / melee'][key] = v
+            end)
+        end
+    end
+
+    F.weaponText = 'weapon: none'
+    local label
+    local function refresh()
+        local id = heldId()
+        if id == currentId then return end
+        currentId = id
+        local class = classify(id)
+        if class ~= current then
+            current = class
+            if C.WeaponProfiles then apply(class or 'Other / melee') end
+        end
+        F.weaponText = ('weapon: %s\nclass: %s%s'):format(
+            id and tostring(id):gsub('^item%.', '') or 'none', class or '-',
+            (C.WeaponProfiles and PROFILE[class or ''] ) and ' (profile applied)' or '')
+            .. (class == 'Bow' and (C.TriggerBow and '\ntriggerbot: bow draw/release mode' or '\ntriggerbot: off while a bow is held') or '')
+        if label then pcall(function() label:SetText(F.weaponText) end) end
+        D.weapon, D.weaponClass = id, class
+        local def = id and RangedDefs and RangedDefs.get and select(2, pcall(RangedDefs.get, id))
+        F.heldDef = type(def) == 'table' and def or nil
+        F.bowFullDraw = type(def) == 'table' and tonumber(def.fullDraw) or nil
+        F.projSpeed = (type(def) == 'table' and (class == 'Bow' or class == 'Projectile gun') and (tonumber(def.speedMax) or 0) > 0) and def.speedMax * 0.95 or nil
+    end
+    task.spawn(function()
+        while running do
+            pcall(refresh)
+            task.wait(0.15)
+        end
+    end)
+
+    -- no recoil: scale the camera kick
+    local origRecoil
+    if CameraCtl and type(CameraCtl.recoil) == 'function' and not table.isfrozen(CameraCtl) then
+        origRecoil = CameraCtl.recoil
+        D.recoilCalls = 0
+        CameraCtl.recoil = function(pitch, yaw)
+            D.recoilCalls += 1
+            if C.NoRecoil then
+                local k = math.clamp(C.RecoilKeep, 0, 100) / 100
+                return origRecoil(pitch * k, yaw * k)
+            end
+            return origRecoil(pitch, yaw)
+        end
+    end
+    -- bow draw charge: time since the button went down (the bow fires on release, so the last 'seen down'
+    -- time is used while the release window is open); speed from the game's own ProjectileMath.launchSpeed
+    local ProjectileMath = req({ 'Shared', 'ProjectileMath' })
+    connect(UIS.InputBegan, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then F.drawStart = os.clock() end
+    end)
+    function F.projSpeedNow()
+        local def = F.heldDef
+        if not (def and ProjectileMath and ProjectileMath.launchSpeed) then return F.projSpeed end
+        local full = tonumber(def.fullDraw) or 0
+        local charge = 1
+        if full > 0 and F.drawStart then
+            local endT = (UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)) and os.clock() or math.max(F.mb1Seen or F.drawStart, F.drawStart)
+            charge = math.clamp((endT - F.drawStart) / full, 0, 1)
+        end
+        local ok, v = pcall(ProjectileMath.launchSpeed, charge, def.speedMin, def.speedMax)
+        return ok and type(v) == 'number' and v > 1 and v * 0.95 or F.projSpeed
+    end
+
+    -- bow shot recorder + ballistic miss measure (diagnostic, always on, ring buffer of 300)
+    D.bowLog = {}
+    local bowPrev, bowWrap
+    if type(Net) == 'table' and type(Net.fire) == 'function' then
+        bowPrev = Net.fire
+        bowWrap = function(name, ...)
+            if name == 'Fire' then
+                local a = { ... }
+                pcall(function()
+                    local pl = Players:FindFirstChild(tostring(D.aimTarget))
+                    local ch = pl and pl.Character
+                    local root = ch and ch:FindFirstChild('HumanoidRootPart')
+                    local rec = { t = os.clock(), a = a, tgt = D.aimTarget, tp = root and root.Position, tv = root and root.AssemblyLinearVelocity }
+                    local log = D.bowLog
+                    log[#log + 1] = rec
+                    if #log > 300 then table.remove(log, 1) end
+                end)
+            end
+            return bowPrev(name, ...)
+        end
+        Net.fire = bowWrap
+    end
+    -- Fire args: [1]=slot [2]=ammo [3..5]=origin [6..8]=dir [9]=charge ...
+    function F.bowMiss(rec)
+        local a = rec.a
+        if not (rec.tp and a[3] and a[8]) then return nil end
+        local def = RangedDefs and RangedDefs.get and select(2, pcall(RangedDefs.get, 'item.compound_bow'))
+        if type(def) ~= 'table' or not ProjectileMath then return nil end
+        local okv, v = pcall(ProjectileMath.launchSpeed, a[9] or 1, def.speedMin, def.speedMax)
+        local okg, g = pcall(RangedDefs.gravityFor, def)
+        if not (okv and okg and type(v) == 'number') then return nil end
+        local org = Vector3.new(a[3], a[4], a[5])
+        local dir = Vector3.new(a[6], a[7], a[8]).Unit
+        local vel = rec.tv or Vector3.zero
+        local best = math.huge
+        for i = 0, 120 do          -- 0 .. 3 s in 25 ms steps, target on a straight line
+            local t = i * 0.025
+            local arrow = org + dir * v * t + Vector3.new(0, 0.5 * g.Y * t * t, 0)
+            best = math.min(best, (arrow - (rec.tp + vel * t)).Magnitude)
+        end
+        return best
+    end
+    function F.bowReport()
+        local n, w2, w4, w8, ms = 0, 0, 0, 0, {}
+        for _, rec in ipairs(D.bowLog) do
+            local m = F.bowMiss(rec)
+            if m then
+                n += 1; ms[#ms + 1] = m
+                if m <= 2 then w2 += 1 end
+                if m <= 4 then w4 += 1 end
+                if m <= 8 then w8 += 1 end
+            end
+        end
+        table.sort(ms)
+        return { n = n, within2 = w2, within4 = w4, within8 = w8, median = ms[math.max(1, math.ceil(n / 2))] }
+    end
+    function F.weaponTeardown()
+        if bowWrap and Net.fire == bowWrap then Net.fire = bowPrev end
+        if origRecoil and CameraCtl and CameraCtl.recoil ~= origRecoil then CameraCtl.recoil = origRecoil end
+    end
+
+    local box = Tabs.Combat:AddRightGroupbox('Weapon profiles')
+    label = box:AddLabel(F.weaponText, true)
+    addToggle(box, 'WeaponProfiles', 'Per-weapon aim settings', 'each weapon class keeps its own FOV, distance, part, lead and smoothing; the aim sliders switch when you change weapon',
+        function() if C.WeaponProfiles and current then apply(current) end end)
+    box:AddLabel('starting values per class are uncalibrated. change a slider while holding a weapon and it is remembered for that class.', true)
+    addToggle(box, 'NoRecoil', 'No recoil', origRecoil and 'scales the camera kick after each gun shot. does not change bullet spread, the server rolls that' or 'camera controller not found: unavailable')
+    box:AddSlider('RecoilKeep', { Text = 'Recoil kept', Default = Defaults.RecoilKeep, Min = 0, Max = 100, Rounding = 0, Suffix = '%',
+        Tooltip = '0 = no kick at all, 100 = normal' })
+    Options.RecoilKeep:OnChanged(function() C.RecoilKeep = math.floor(Options.RecoilKeep.Value + 0.5) end)
+end)()
+
+--==================================================================
 --  TEARDOWN (Library:Unload, the Unload key, or the overlay being destroyed)
 --==================================================================
 teardown = function()
@@ -7335,6 +8105,9 @@ teardown = function()
     pcall(F.featuresTeardown)
     pcall(F.resumeTeardown)
     pcall(function() RunService:UnbindFromRenderStep('MNGOInstantTurn') end)
+    pcall(F.triggerRelease)
+    pcall(F.antiAimTeardown)
+    pcall(F.weaponTeardown)
     pcall(function() RunService:UnbindFromRenderStep(FC_BIND) end)
     pcall(function() CAS:UnbindAction(FC_SINK) end)
     pcall(gfxRestoreAll)
@@ -7342,7 +8115,7 @@ teardown = function()
     table.clear(tracked)
     -- the shared __namecall layer cannot be removed; its handler is cleared so it passes everything through
     if GUI.Parent then GUI:Destroy() end
-    print('[MNGO V51] unloaded')
+    print('[MNGO V52] unloaded')
 end
 Library:OnUnload(teardown)
 
@@ -7352,15 +8125,18 @@ Library:OnUnload(teardown)
 -- applies the autoload config (if one is marked); toggles fire OnChanged on load,
 -- so graphics tweaks saved in the config are re-applied through queueGfx
 SaveManager:LoadAutoloadConfig()
-for _, k in ipairs(RELEASE.lockedOff) do
-    C[k] = false
-    pcall(function() if Toggles[k] and Toggles[k].Value then Toggles[k]:SetValue(false) end end)
-end
-C.RouteTravel = 'Walk'
-pcall(function() if Options.RouteTravel and Options.RouteTravel.Value ~= 'Walk' then Options.RouteTravel:SetValue('Walk') end end)
 pcall(F.resumeBoot)
 
-log('INFO', 'MNGO V51 ready.')
+;(function()
+    if not F.RELEASE.gate then return end
+    for _, k in ipairs(F.RELEASE.lockedOff) do
+        C[k] = false
+        pcall(function() if Toggles[k] and Toggles[k].Value then Toggles[k]:SetValue(false) end end)
+    end
+    C.RouteTravel = 'Walk'
+    pcall(function() if Options.RouteTravel and Options.RouteTravel.Value ~= 'Walk' then Options.RouteTravel:SetValue('Walk') end end)
+end)()
+log('INFO', 'MNGO V52 ready.')
 genv.MNGO_DEBUG = { D = D, tracked = tracked, contMem = contMem, capByStruct = capByStruct, idIndex = idIndex, C = C, Toggles = Toggles, Options = Options, Library = Library,
     freecamNudge = function(v) fcPos = fcPos + v end, F = F, feat = F.feat }  -- inspection handle
-print(('[MNGO V51] loaded. silent %s'):format(D.hookInstalled and 'hook' or 'yaw'))
+print(('[MNGO V52] loaded. silent %s'):format(D.hookInstalled and 'hook' or 'yaw'))
