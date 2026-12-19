@@ -1,7 +1,16 @@
--- MNGO SCRIPT source  |  V52  |  MNGO V48 logic on the Linoria-style MNGO library
+-- MNGO SCRIPT source  |  V52.1  |  MNGO V48 logic on the Linoria-style MNGO library
 -- Game: PRIMAL: Evolved (reads modules under ReplicatedStorage.BadWave)
 --
--- [V52 release gate ON: auto armor and triggerbot were confirmed live and are available; the other unconfirmed features are locked and hidden]
+-- [V52.1  2026-12-19]  release gate OFF: every feature is visible and can be switched on. Features that were never
+--          confirmed live (listed in F.RELEASE.lockedOff) still START off; nothing unconfirmed runs until you tick it.
+--          * silent aim / lock / snap: arrow-drop compensation for bows and projectile guns (Prediction > "Arrow drop
+--            compensation"), using the held weapon's launch speed and RangedDefs.gravityFor; unverified in a live shot
+--          * weapon profiles now start OFF, the "Other / melee" profile is taken from your config AFTER it loads (it used
+--            to grab the defaults and put them back over your config), and per-class edits are saved to
+--            MNGO/PRIMAL-Evolved/weapon_profiles.json so they survive a re-run
+--          * auto heal: the "no Healing Tonic" warning called an out-of-scope notify and errored; fixed
+-- [V52 notes below describe the V52 release, where the gate was ON; auto armor, triggerbot, anti AFK, auto heal, weapon
+--          profiles and no recoil were already unlocked in V52]
 -- [V52 vs the V51 release]  confirmed live on PRIMAL: Evolved (2026-12-17/18) and switched ON:
 --          * anti AFK (the game's Idled connections fired, kicks blocked counter went up; keepalive every 240 s)
 --          * auto rejoin keeps its saved state across a leave to the lobby (a KICK is not covered)
@@ -285,7 +294,7 @@ local Defaults = {
     AimWild = true, AimTamed = true, AimSleepersOnly = false,
     AimMinLevel = 0, AimSkipOwnTribe = true, AimVisibleOnly = false,
     AimPrediction = true, AimLeadMs = 50, AimStickiness = 0.4, AimCounterAA = false,
-    WeaponProfiles = true, NoRecoil = false, RecoilKeep = 0,
+    WeaponProfiles = false, NoRecoil = false, AimDropComp = true, RecoilKeep = 0,
     AimTurnBody = true,
     -- Movement
     Fly = false, FlySpeed = 20, Noclip = false, NoclipSpeed = 20,
@@ -377,7 +386,7 @@ F.RELEASE = {
 -- gate = true: the keys in lockedOff cannot be switched on and the groups in hiddenGroups are hidden (the V51 public release).
 -- gate = false (this build): every group is visible and every toggle can be switched on and off, but the keys in
 -- lockedOff still DEFAULT to off, so nothing unconfirmed starts running by itself.
-F.RELEASE.gate = true
+F.RELEASE.gate = false   -- V52.1: every feature unlocked (unconfirmed ones still default off)
 F.RELEASE.locked = {}
 for _, k in ipairs(F.RELEASE.lockedOff) do
     if F.RELEASE.gate then F.RELEASE.locked[k] = true end
@@ -1028,7 +1037,7 @@ local trigStroke = new('UIStroke', trigRing, { Thickness = 1, Color = Colors.tri
 --==================================================================
 local Window = Library:CreateWindow({
     Title = 'MNGO',
-    Footer = 'V52  //  PRIMAL: Evolved',
+    Footer = 'V52.1  //  PRIMAL: Evolved',
     Icon = (function()
         -- window logo: the MNG0 Club badge, written to the executor workspace once and loaded as a custom asset
         local LOGO = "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"
@@ -1339,6 +1348,8 @@ do
     addToggle(cbPredict, 'AimPrediction', 'Lead moving targets')
     addToggle(cbPredict, 'AimCounterAA', 'Counter anti-aim (aim at the centre of a sway)',
         'unverified against a real anti-aim user: when a player target jitters or sways, aims at the least-squares centre of its last 0.9 s instead of its current spot')
+    addToggle(cbPredict, 'AimDropComp', 'Arrow drop compensation',
+        'bows and projectile guns: aims above the target by how far the shot falls on the way (launch speed and gravity from the held weapon). works in silent, lock and snap. unverified: if long shots now fly high, turn it off')
     addSlider(cbPredict, 'AimLeadMs', 'Lead time', 0, 200, 0, ' ms', 'uncalibrated: tune against your weapon projectile speed')
 
     local cbTrig = Tabs.Combat:AddRightGroupbox('Triggerbot')
@@ -5195,6 +5206,30 @@ function F.counterAntiAim(d, point, part)
     return icpt + slope * (now + lead - t0) + (point - part.Position)
 end
 
+-- Arrow drop: the projectile leaves along the aim direction at the launch speed and falls with the weapon's gravity
+-- (RangedDefs.gravityFor, read when the weapon is picked up).  Aim above the target by the drop over the flight
+-- time; a few fixed-point passes settle the launch angle.  Only while a bow / projectile gun is held.
+function F.dropAim(point, origin)
+    if not C.AimDropComp or not F.projSpeed or typeof(origin) ~= 'Vector3' then return point end
+    local g = F.projGravity
+    if typeof(g) ~= 'Vector3' or g.Y >= -0.01 then return point end
+    local sp = (F.projSpeedNow and F.projSpeedNow()) or F.projSpeed
+    if type(sp) ~= 'number' or sp <= 1 then return point end
+    local fall = -g.Y
+    local delta = point - origin
+    local flat = Vector3.new(delta.X, 0, delta.Z).Magnitude
+    if flat < 2 then return point end
+    local lift = 0
+    for _ = 1, 4 do
+        local t = Vector3.new(delta.X, delta.Y + lift, delta.Z).Magnitude / sp
+        if t > 6 then return point end
+        lift = 0.5 * fall * t * t
+    end
+    if lift ~= lift or lift > flat then return point end   -- NaN, or steeper than 45 deg: out of range
+    D.dropLift = lift
+    return point + Vector3.new(0, lift, 0)
+end
+
 local function predictedPoint(d, point, motionPart)
     if C.AimCounterAA and motionPart and (d.kind == 'player' or d.kind == 'npc') then
         local cp = F.counterAntiAim(d, point, motionPart)
@@ -5429,6 +5464,7 @@ local function snapTo(point)
     local saved = camera.CFrame
     restoreToken += 1
     local token = restoreToken
+    point = F.dropAim(point, saved.Position)
     camera.CFrame = CFrame.lookAt(saved.Position, point)
     local char = player.Character
     local root = char and char:FindFirstChild('HumanoidRootPart')
@@ -5470,6 +5506,7 @@ local function lockOnto(point, dt)
     if not camera then return end
     local alpha = smoothAlpha(dt)
     local camCF = camera.CFrame
+    point = F.dropAim(point, camCF.Position)
     camera.CFrame = camCF:Lerp(CFrame.lookAt(camCF.Position, point), alpha)
     if C.AimTurnBody then
         local char = player.Character
@@ -5567,7 +5604,7 @@ local function tryRedirect(self, method, args)
         if camLook:Dot(direction / dirMag) < 0.5 then return false end
         local _, point = hookTarget()
         if not point then return false end
-        args[2] = (point - origin).Unit * dirMag
+        args[2] = (F.dropAim(point, origin) - origin).Unit * dirMag
         D.redirects = (D.redirects or 0) + 1
         D.redirectAt = os.clock()
         return true
@@ -5578,7 +5615,7 @@ local function tryRedirect(self, method, args)
         local _, point = hookTarget()
         if not point then return false end
         -- caller expects a Ray back; we build one straight to the target
-        local dir = point - camPos
+        local dir = F.dropAim(point, camPos) - camPos
         if dir.Magnitude < 1 then return false end
         return true, Ray.new(camPos, dir.Unit * 5000)
     end
@@ -7819,7 +7856,7 @@ end)()
         local cont, slot = tonicSlot()
         if not cont then
             D.healNoTonic = (D.healNoTonic or 0) + 1
-            if os.clock() - lastWarn > 20 then lastWarn = os.clock(); notify('auto heal: no Healing Tonic in your pack', 4) end
+            if os.clock() - lastWarn > 20 then lastWarn = os.clock(); F.notify('auto heal: no Healing Tonic in your pack', 4) end
             return false
         end
         lastUse = os.clock()
@@ -7901,7 +7938,46 @@ end)()
     }
     local KEYS = { 'AimFov', 'AimMaxDistance', 'AimPart', 'AimLeadMs', 'AimSmooth' }
     local current, currentId, applying = nil, nil, false
-    PROFILE['Other / melee'] = { AimFov = C.AimFov, AimMaxDistance = C.AimMaxDistance, AimPart = C.AimPart, AimLeadMs = C.AimLeadMs, AimSmooth = C.AimSmooth }
+    -- ready stays false until the autoload config has been applied (F.weaponBoot); before that no profile is
+    -- applied and no slider change is written into a profile
+    local WPS = { ready = false, saveQueued = false, file = 'MNGO/PRIMAL-Evolved/weapon_profiles.json' }
+    function WPS.snapshotMain()
+        return { AimFov = C.AimFov, AimMaxDistance = C.AimMaxDistance, AimPart = C.AimPart, AimLeadMs = C.AimLeadMs, AimSmooth = C.AimSmooth }
+    end
+    PROFILE['Other / melee'] = WPS.snapshotMain()
+    function WPS.save()
+        if WPS.saveQueued then return end
+        WPS.saveQueued = true
+        task.delay(1, function()
+            WPS.saveQueued = false
+            pcall(function()
+                if type(writefile) ~= 'function' then return end
+                if type(makefolder) == 'function' and type(isfolder) == 'function' then
+                    if not isfolder('MNGO') then makefolder('MNGO') end
+                    if not isfolder('MNGO/PRIMAL-Evolved') then makefolder('MNGO/PRIMAL-Evolved') end
+                end
+                writefile(WPS.file, game:GetService('HttpService'):JSONEncode({ v = 1, profiles = PROFILE }))
+            end)
+        end)
+    end
+    WPS.LIMITS = { AimFov = { 1, 90 }, AimMaxDistance = { 10, 2000 }, AimLeadMs = { 0, 500 }, AimSmooth = { 0, 95 } }
+    function WPS.load()
+        local ok, t = pcall(function()
+            if type(readfile) ~= 'function' or type(isfile) ~= 'function' or not isfile(WPS.file) then return nil end
+            return game:GetService('HttpService'):JSONDecode(readfile(WPS.file))
+        end)
+        if not ok or type(t) ~= 'table' or type(t.profiles) ~= 'table' then return end
+        for class, saved in pairs(t.profiles) do
+            local prof = PROFILE[class]
+            if prof and type(saved) == 'table' then
+                for key, lim in pairs(WPS.LIMITS) do
+                    local v = tonumber(saved[key])
+                    if v and v == v then prof[key] = math.clamp(math.floor(v + 0.5), lim[1], lim[2]) end
+                end
+                if type(saved.AimPart) == 'string' and Options.AimPart and type(Options.AimPart.Values) == 'table' and table.find(Options.AimPart.Values, saved.AimPart) then prof.AimPart = saved.AimPart end
+            end
+        end
+    end
 
     local function classify(id)
         if not id then return nil end
@@ -7945,8 +8021,9 @@ end)()
                 local v = opt.Value
                 if type(v) == 'number' then v = math.floor(v + 0.5) end
                 C[key] = v
-                if applying or not C.WeaponProfiles then return end
-                PROFILE[current or 'Other / melee'][key] = v
+                if applying or not WPS.ready or not C.WeaponProfiles then return end
+                local prof = PROFILE[current or 'Other / melee']
+                if prof and prof[key] ~= v then prof[key] = v; WPS.save() end
             end)
         end
     end
@@ -7960,7 +8037,7 @@ end)()
         local class = classify(id)
         if class ~= current then
             current = class
-            if C.WeaponProfiles then apply(class or 'Other / melee') end
+            if WPS.ready and C.WeaponProfiles then apply(class or 'Other / melee') end
         end
         F.weaponText = ('weapon: %s\nclass: %s%s'):format(
             id and tostring(id):gsub('^item%.', '') or 'none', class or '-',
@@ -7972,6 +8049,13 @@ end)()
         F.heldDef = type(def) == 'table' and def or nil
         F.bowFullDraw = type(def) == 'table' and tonumber(def.fullDraw) or nil
         F.projSpeed = (type(def) == 'table' and (class == 'Bow' or class == 'Projectile gun') and (tonumber(def.speedMax) or 0) > 0) and def.speedMax * 0.95 or nil
+        local grav
+        if F.projSpeed and RangedDefs and type(RangedDefs.gravityFor) == 'function' then
+            local okg, g = pcall(RangedDefs.gravityFor, def)
+            if okg and typeof(g) == 'Vector3' then grav = g
+            elseif okg and type(g) == 'number' and g == g then grav = Vector3.new(0, -math.abs(g), 0) end
+        end
+        F.projGravity = grav
     end
     task.spawn(function()
         while running do
@@ -8006,7 +8090,7 @@ end)()
         local full = tonumber(def.fullDraw) or 0
         local charge = 1
         if full > 0 and F.drawStart then
-            local endT = (UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)) and os.clock() or math.max(F.mb1Seen or F.drawStart, F.drawStart)
+            local endT = (UIS.IsMouseButtonPressed(UIS, Enum.UserInputType.MouseButton1)) and os.clock() or math.max(F.mb1Seen or F.drawStart, F.drawStart)
             charge = math.clamp((endT - F.drawStart) / full, 0, 1)
         end
         local ok, v = pcall(ProjectileMath.launchSpeed, charge, def.speedMin, def.speedMax)
@@ -8069,6 +8153,13 @@ end)()
         table.sort(ms)
         return { n = n, within2 = w2, within4 = w4, within8 = w8, median = ms[math.max(1, math.ceil(n / 2))] }
     end
+    -- called once the autoload config is in: melee keeps the config's aim values, saved class edits come back
+    function F.weaponBoot()
+        PROFILE['Other / melee'] = WPS.snapshotMain()
+        WPS.load()
+        WPS.ready = true
+        if C.WeaponProfiles then apply(current or 'Other / melee') end
+    end
     function F.weaponTeardown()
         if bowWrap and Net.fire == bowWrap then Net.fire = bowPrev end
         if origRecoil and CameraCtl and CameraCtl.recoil ~= origRecoil then CameraCtl.recoil = origRecoil end
@@ -8077,7 +8168,7 @@ end)()
     local box = Tabs.Combat:AddRightGroupbox('Weapon profiles')
     label = box:AddLabel(F.weaponText, true)
     addToggle(box, 'WeaponProfiles', 'Per-weapon aim settings', 'each weapon class keeps its own FOV, distance, part, lead and smoothing; the aim sliders switch when you change weapon',
-        function() if C.WeaponProfiles and current then apply(current) end end)
+        function() if WPS.ready and C.WeaponProfiles then apply(current or 'Other / melee') end end)
     box:AddLabel('starting values per class are uncalibrated. change a slider while holding a weapon and it is remembered for that class.', true)
     addToggle(box, 'NoRecoil', 'No recoil', origRecoil and 'scales the camera kick after each gun shot. does not change bullet spread, the server rolls that' or 'camera controller not found: unavailable')
     box:AddSlider('RecoilKeep', { Text = 'Recoil kept', Default = Defaults.RecoilKeep, Min = 0, Max = 100, Rounding = 0, Suffix = '%',
@@ -8115,7 +8206,7 @@ teardown = function()
     table.clear(tracked)
     -- the shared __namecall layer cannot be removed; its handler is cleared so it passes everything through
     if GUI.Parent then GUI:Destroy() end
-    print('[MNGO V52] unloaded')
+    print('[MNGO V52.1] unloaded')
 end
 Library:OnUnload(teardown)
 
@@ -8125,6 +8216,7 @@ Library:OnUnload(teardown)
 -- applies the autoload config (if one is marked); toggles fire OnChanged on load,
 -- so graphics tweaks saved in the config are re-applied through queueGfx
 SaveManager:LoadAutoloadConfig()
+pcall(F.weaponBoot)
 pcall(F.resumeBoot)
 
 ;(function()
@@ -8136,7 +8228,7 @@ pcall(F.resumeBoot)
     C.RouteTravel = 'Walk'
     pcall(function() if Options.RouteTravel and Options.RouteTravel.Value ~= 'Walk' then Options.RouteTravel:SetValue('Walk') end end)
 end)()
-log('INFO', 'MNGO V52 ready.')
+log('INFO', 'MNGO V52.1 ready.')
 genv.MNGO_DEBUG = { D = D, tracked = tracked, contMem = contMem, capByStruct = capByStruct, idIndex = idIndex, C = C, Toggles = Toggles, Options = Options, Library = Library,
     freecamNudge = function(v) fcPos = fcPos + v end, F = F, feat = F.feat }  -- inspection handle
-print(('[MNGO V52] loaded. silent %s'):format(D.hookInstalled and 'hook' or 'yaw'))
+print(('[MNGO V52.1] loaded. silent %s'):format(D.hookInstalled and 'hook' or 'yaw'))
